@@ -254,6 +254,21 @@ body {
   gap: 8px;
 }
 
+#model-list {
+  margin-top: 6px;
+  padding: 4px;
+  font-family: inherit;
+}
+
+#model-list option {
+  padding: 4px 6px;
+  border-radius: 4px;
+}
+
+#model-list option:hover {
+  background: var(--panel);
+}
+
 .settings .model-picker .secondary-button {
   margin-top: 0;
   line-height: 1;

@@ -49,15 +49,15 @@
         </label>
 
         <div class="field">
-          <span>모델</span>
+          <span id="model-label">모델</span>
           <div class="model-picker">
-            <input id="model" type="text" list="model-list" autocomplete="off"
+            <input id="model" type="text" aria-labelledby="model-label" aria-controls="model-list" autocomplete="off"
                    spellcheck="false" placeholder="예: gpt-5.4-mini">
             <button id="fetch-models-button" class="secondary-button" type="button">
               모델 가져오기
             </button>
           </div>
-          <datalist id="model-list"></datalist>
+          <select id="model-list" size="6" aria-label="조회한 모델 목록" hidden></select>
           <p id="model-notice" class="field-notice" role="status" aria-live="polite"></p>
         </div>
 
@@ -106,21 +106,32 @@
         </label>
 
         <label class="field">
+          <span>번역 사용 목적</span>
+          <select id="batch-preset">
+            <option value="speed">체감 속도 우선 (기본값)</option>
+            <option value="balanced">균형형</option>
+            <option value="cost">비용 절감 우선</option>
+            <option value="custom" disabled hidden>직접 설정</option>
+          </select>
+        </label>
+        <p class="field-notice">선택하면 아래 세 값이 함께 변경됩니다. 각 값은 직접 조정할 수 있습니다.</p>
+
+        <label class="field">
           <span>배치 크기 (한 요청당 세그먼트 수, 1~100)</span>
           <input id="batch-size" type="number" min="1" max="100" step="1"
-                 inputmode="numeric" placeholder="예: 30 (느린 모델은 작게)">
+                 inputmode="numeric" placeholder="기본값 10">
         </label>
 
         <label class="field">
           <span>배치 문자 수 캡 (한 요청당 최대 문자, 500~20000)</span>
           <input id="max-chars" type="number" min="500" max="20000" step="100"
-                 inputmode="numeric" placeholder="예: 5000 (세그먼트 수와 함께 먼저 도달하는 쪽 적용)">
+                 inputmode="numeric" placeholder="기본값 1000">
         </label>
 
         <label class="field">
-          <span>동시 실행 수 (배치를 동시에 몇 개 요청할지, 1~10 · 높을수록 빠름)</span>
+          <span>동시 실행 수 (1~10, 요청 제한 오류가 나면 낮추세요)</span>
           <input id="concurrency" type="number" min="1" max="10" step="1"
-                 inputmode="numeric" placeholder="예: 3 (레이트리밋이 나면 낮추세요)">
+                 inputmode="numeric" placeholder="기본값 5">
         </label>
 
         <label class="field">
@@ -143,7 +154,7 @@
         <p id="save-notice" class="notice" role="status" aria-live="polite"></p>
 
         <div class="field">
-          <span>속도 측정 (동봉 예문을 1회 번역해 초당 토큰 수 측정)</span>
+          <span>속도 측정 (현재 배치 설정에 따라 여러 번 과금될 수 있음)</span>
           <button id="speed-test-button" class="secondary-button" type="button">속도 측정</button>
           <p id="speed-notice" class="field-notice" role="status" aria-live="polite"></p>
         </div>

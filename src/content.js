@@ -4,7 +4,7 @@
 //   해당 요소의 innerHTML 을 번역함. SVG/수식/코드 블록 같은 제외 하위 트리는
 //   플레이스홀더로 축약했다가 응답 적용 시 원본 DOM 으로 복원함. 문장 중간에
 //   <a>/<em> 같은 인라인 태그가 섞여도 블록 단위 문맥으로 번역함.
-// - 뷰포트에 들어오는 블록만 순차적으로 번역함(IntersectionObserver).
+// - 뷰포트에 들어오는 블록을 배치 단위로 병렬 번역함(IntersectionObserver).
 // - 스크롤로 새 영역이 나타나거나 DOM 이 동적으로 추가되면 자동으로 이어서 번역함.
 // 동일 페이지에 스크립트가 중복 주입되어도 한 번만 초기화되도록 IIFE + 전역 플래그로 보호함.
 
@@ -63,19 +63,21 @@
   // 한 번의 API 호출에 담을 최대 세그먼트(블록) 수 / 최대 문자 수(둘 다 설정으로 조정 가능).
   // 배치는 두 상한 중 먼저 도달하는 쪽에서 끊김. 문자 수는 블록 innerHTML 길이 기준.
   // 느린 모델은 배치를 작게 하면 배치당 응답이 빨라져 타임아웃 위험이 줄어듦.
-  const DEFAULT_BATCH_SIZE = 30;
-  const DEFAULT_MAX_CHARS = 5000;
+  const DEFAULT_BATCH_SIZE = 10;
+  const DEFAULT_MAX_CHARS = 1000;
   let maxSegmentsPerBatch = DEFAULT_BATCH_SIZE;
   let maxCharsPerBatch = DEFAULT_MAX_CHARS;
 
-  // 한 번의 플러시에서 동시에 진행할 배치(=API 왕복) 수 상한.
+  // 세션에서 동시에 진행할 배치(=API 왕복) 수 상한.
   // 배치 간에는 데이터 의존성이 없으므로(블록별 독립 치환), 상한만큼 요청을 동시에
   // 띄워 총 소요 시간을 "왕복 지연의 누적"이 아닌 "가장 느린 왕복"에 가깝게 줄임.
   // 너무 크게 잡으면 레이트리밋(429)을 유발하므로 프로바이더 백오프와 함께 상한을 둠.
-  const DEFAULT_CONCURRENCY = 3;
+  const DEFAULT_CONCURRENCY = 5;
   let maxConcurrentBatches = DEFAULT_CONCURRENCY;
 
-  // 스캔/플러시 디바운스 지연(ms).
+  const FLUSH_DELAY_MS = 50;
+
+  // 변경 영역 검사 및 재적용 대기 시간(ms).
   const DEBOUNCE_MS = 250;
 
   // 번역 시작 후 "대상 0건" 안내를 띄우기 전 늦은 렌더를 기다리는 시간(ms).
@@ -85,14 +87,20 @@
   const appliedBlockStates = new WeakMap(); // 적용 HTML과 재렌더 복구 상태
   const overlayTranslationCache = new Map(); // Reddit 소유 DOM 재생성 시 재사용할 {text, html}
   let failedBlocks = new Set(); // 최종적으로 화면 적용에 실패한 블록
-  const queuedBlocks = new WeakSet(); // 큐에 이미 담긴 블록 요소(중복 방지)
+  let queuedBlocks = new WeakSet(); // 큐에 이미 담긴 블록 요소(중복 방지)
   let observedEls = new WeakSet(); // IntersectionObserver 로 관찰 중인 블록(세션 중지 시 교체)
   let mutationRoots = new WeakSet(); // MutationObserver 로 감시 중인 문서/ShadowRoot
 
   const pendingBlocks = new Set(); // 뷰포트 진입 후 번역 대기 중인 블록 요소
 
   let active = false; // 번역 세션 활성 여부
-  let flushing = false; // 플러시 진행 중 여부(동시 실행 방지)
+  let session = 0;
+  const jobs = [];
+  const sharedBlocks = new Map();
+  const translationCache = new Map();
+  const CACHE_LIMIT = 500;
+  let startedAtMs = 0;
+  let firstAppliedMs = null;
   // 병렬 배치의 진행 상황 집계용 상태. 여러 배치가 동시에 진행되므로 개별 배치가
   // 각자 토스트를 덮어쓰지 않고, "진행 중 요청 수 / 완료 블록 수"를 하나로 갱신함.
   let inFlightBatches = 0; // 현재 진행 중인 번역 요청(배치) 수
@@ -104,6 +112,8 @@
   let io = null; // IntersectionObserver
   let mo = null; // MutationObserver
   let scanTimer = null;
+  const dirtyRoots = new Set();
+  const dirtyBlocks = new Set();
   let flushTimer = null;
 
   /**
@@ -163,7 +173,12 @@
     }
     if (changes.batchSize) applyBatchSize(changes.batchSize.newValue);
     if (changes.maxChars) applyMaxChars(changes.maxChars.newValue);
-    if (changes.concurrency) applyConcurrency(changes.concurrency.newValue);
+    if (changes.concurrency) {
+      applyConcurrency(changes.concurrency.newValue);
+      drainJobs();
+    }
+    if (["provider", "credentials", "tone", "glossary", "reasoningEffort", "apiKey", "model"]
+      .some((key) => changes[key])) clearCaches();
   });
 
   /**
@@ -199,11 +214,10 @@
    * 인라인 태그(INLINE_TAGS)는 통과하므로, 인라인 요소로 쪼개진 텍스트 노드들이
    * 같은 블록 요소로 수렴함.
    *
-   * @param {Text} node - 시작 텍스트 노드.
+   * @param {Element} el - 텍스트를 포함한 요소.
    * @returns {Element|null} 블록 조상 요소. 없으면 null.
    */
-  function blockContainer(node) {
-    let el = node.parentElement;
+  function blockContainer(el) {
     if (!el) return null;
     while (el.parentElement && el !== document.body && isInlineElement(el)) {
       el = el.parentElement;
@@ -304,7 +318,7 @@
     while ((node = walker.nextNode())) {
       const parent = node.parentElement;
       if (!parent || SKIP_TAGS.has(parent.tagName)) continue;
-      const block = blockContainer(node);
+      const block = blockContainer(parent);
       if (block) blocks.add(block);
     }
 
@@ -324,8 +338,13 @@
     // 텍스트 노드를 블록 조상 단위로 집계함(중복 블록은 Set 으로 한 번만).
     const blocks = new Set();
     collectBlocks(document.body, blocks);
+    observeBlocks(blocks);
+  }
+
+  function observeBlocks(blocks) {
 
     let hasEagerBlocks = false;
+    const before = translatedBlockCount;
     for (const el of blocks) {
       if (!isTranslatableBlock(el)) continue;
       foundBlockCount++;
@@ -360,6 +379,7 @@
       }
     }
     if (hasEagerBlocks) scheduleFlush();
+    if (before !== translatedBlockCount) renderProgress();
   }
 
   /**
@@ -395,16 +415,34 @@
     scheduleFlush();
   }
 
-  /** 플러시를 디바운스하여 예약함(짧은 시간에 여러 블록이 진입해도 배치로 묶기 위함). */
+  /** 첫 블록 진입 시점부터 일정 시간 동안 들어온 블록을 묶음. */
   function scheduleFlush() {
-    if (flushTimer) clearTimeout(flushTimer);
-    flushTimer = setTimeout(flush, DEBOUNCE_MS);
+    if (flushTimer || !pendingBlocks.size) return;
+    flushTimer = setTimeout(flush, FLUSH_DELAY_MS);
   }
 
-  /** 스캔을 디바운스하여 예약함(DOM 변경이 연속으로 발생할 때 과도한 스캔 방지). */
-  function scheduleScan() {
-    if (scanTimer) clearTimeout(scanTimer);
-    scanTimer = setTimeout(scanAndObserve, DEBOUNCE_MS);
+  // 추가된 하위 트리와 텍스트가 변경된 블록만 한 번씩 검사함.
+  function scheduleScan(root) {
+    if (root) dirtyRoots.add(root);
+    if (scanTimer) return;
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      const blocks = new Set();
+      for (const el of dirtyBlocks) {
+        if (el.isConnected) blocks.add(blockContainer(el));
+      }
+      for (const el of dirtyRoots) {
+        if (!el.isConnected) continue;
+        let parent = el.parentElement;
+        while (parent && !dirtyRoots.has(parent)) parent = parent.parentElement;
+        if (parent) continue;
+        collectBlocks(el, blocks);
+        if (el.shadowRoot) collectBlocks(el.shadowRoot, blocks);
+      }
+      dirtyBlocks.clear();
+      dirtyRoots.clear();
+      if (active) observeBlocks(blocks);
+    }, DEBOUNCE_MS);
   }
 
   /**
@@ -414,7 +452,6 @@
    * @param {MutationRecord[]} mutations - DOM 변경 목록.
    */
   function handleMutations(mutations) {
-    let shouldScan = false;
     for (const mutation of mutations) {
       let el = mutation.target instanceof Element
         ? mutation.target
@@ -422,7 +459,16 @@
       if (el?.closest("faceplate-number") && /(^|\.)reddit\.com$/i.test(location.hostname)) {
         continue;
       }
-      shouldScan = true;
+      if (el === toastEl && toastEl) continue;
+      if (el && !translatedBlocks.has(el) && !SKIP_TAGS.has(el.tagName)
+        && el !== document.documentElement && el !== document.head) {
+        dirtyBlocks.add(el);
+      }
+      if (!translatedBlocks.has(el) || appliedBlockStates.get(el)?.overlay) {
+        for (const node of mutation.addedNodes || []) {
+          if (node instanceof Element && node !== toastEl) dirtyRoots.add(node);
+        }
+      }
 
       while (el) {
         const state = appliedBlockStates.get(el);
@@ -434,6 +480,7 @@
               appliedBlockStates.delete(el);
               translatedBlocks.delete(el);
               queuedBlocks.delete(el);
+              dirtyBlocks.add(el);
               if (state.counted) translatedBlockCount--;
               log("content/handleMutations", "overlay target source changed; scheduling retranslation", {
                 tagName: el.tagName,
@@ -499,8 +546,10 @@
             }
             pendingReapplies++;
             const delay = DEBOUNCE_MS * state.reapplyCount;
+            const reapplySession = session;
             state.timer = setTimeout(() => {
               state.timer = null;
+              if (session !== reapplySession) return;
               pendingReapplies--;
               const currentEl = resolveAppliedBlock(el, state);
               if (currentEl && currentEl.innerHTML !== state.html) {
@@ -540,7 +589,7 @@
         }
       }
     }
-    if (shouldScan) scheduleScan();
+    if (dirtyRoots.size || dirtyBlocks.size) scheduleScan();
   }
 
   /** @param {Element} el - 화면 적용에 실패한 블록. */
@@ -784,30 +833,37 @@
     }
   }
 
-  /**
-   * 배치 목록을 동시 실행 상한 내에서 병렬로 번역함.
-   *
-   * 배치들은 서로 독립적으로 각 블록을 치환하고 응답도 인덱스 키로 정렬되므로,
-   * 순서에 관계없이 동시에 처리해도 안전함. maxConcurrentBatches 개의 워커가
-   * 공유 커서에서 다음 배치를 하나씩 가져가 처리하여, 한 배치의 왕복 지연이
-   * 다음 배치를 막지 않도록 함.
-   *
-   * @param {Array<Array<{el: Element, html: string, protectedNodes: Element[], protectedId: string}>>} batches
-   *   translateBatch 로 처리할 배치들의 배열.
-   * @returns {Promise<void>} 모든 배치 처리가 끝나면 해소됨.
-   */
-  async function runBatchesConcurrently(batches) {
-    let cursor = 0;
-    const worker = async () => {
-      while (active && cursor < batches.length) {
-        const batch = batches[cursor++];
-        await translateBatch(batch);
-      }
-    };
-    const workerCount = Math.min(maxConcurrentBatches, batches.length);
-    const workers = [];
-    for (let i = 0; i < workerCount; i++) workers.push(worker());
-    await Promise.all(workers);
+  function clearCaches() {
+    sharedBlocks.clear();
+    translationCache.clear();
+    overlayTranslationCache.clear();
+  }
+
+  function remember(cache, key, value) {
+    cache.set(key, value);
+    if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+  }
+
+  // 일반 요청과 누락 재시도가 동일한 동시 요청 한도를 공유함.
+  function drainJobs() {
+    while (active && jobs.length && inFlightBatches < maxConcurrentBatches) {
+      const job = jobs.shift();
+      void translateBatch(job.blocks, job.retryMissing);
+    }
+  }
+
+  // 설정 변경 전에 보낸 응답은 해당 블록에만 적용하고 새 캐시에 넣지 않음.
+  function finishGroup(block, apply) {
+    const current = sharedBlocks.get(block.sourceKey) === block;
+    if (current) sharedBlocks.delete(block.sourceKey);
+    for (const item of block.copies || [block]) apply(item, current);
+  }
+
+  function failGroup(block) {
+    finishGroup(block, (item) => {
+      queuedBlocks.delete(item.el);
+      markBlockFailed(item.el);
+    });
   }
 
   /**
@@ -815,7 +871,7 @@
    *
    * 지금 뷰포트 안에 실제로 보이는 블록을 앞쪽에, 각 그룹 내에서는 화면 위→아래
    * (top 오름차순)로 배치하여, 사용자가 보고 있는 영역이 가장 먼저 번역되도록 함.
-   * 병렬 워커가 커서 앞쪽부터 배치를 집으므로, 이 정렬만으로 동시 실행 상한만큼
+   * 대기열 앞쪽부터 배치를 전송하므로, 이 정렬만으로 동시 실행 상한만큼
    * 화면 상단 영역이 우선 처리됨. getBoundingClientRect 는 리플로우를 유발하므로
    * 블록당 한 번만 읽어 캐시함(정렬 비교 중 재측정 방지).
    *
@@ -844,23 +900,40 @@
   /**
    * 대기 중인 블록을 배치로 나누어 번역 요청 후 결과로 치환함.
    */
-  async function flush() {
-    if (flushing || !active || pendingBlocks.size === 0) return;
-    flushing = true;
-
-    try {
-      const blocks = [...pendingBlocks];
-      pendingBlocks.clear();
-      // 화면에 보이는 영역을 먼저 번역하도록 표시 우선순위로 정렬함(체감 속도 개선).
-      sortByViewportPriority(blocks);
-      const preparedBlocks = blocks.map(prepareBlock).filter(Boolean);
-
-      await runBatchesConcurrently(makeBatches(preparedBlocks));
-    } finally {
-      flushing = false;
-      // 플러시 중 새로 쌓인 대기 블록이 있으면 이어서 처리함.
-      if (active && pendingBlocks.size > 0) scheduleFlush();
+  function flush() {
+    flushTimer = null;
+    if (!active || !pendingBlocks.size) return;
+    const blocks = [...pendingBlocks];
+    pendingBlocks.clear();
+    sortByViewportPriority(blocks);
+    const unique = [];
+    for (const el of blocks) {
+      if (!el.isConnected) {
+        queuedBlocks.delete(el);
+        continue;
+      }
+      const block = prepareBlock(el);
+      if (!block) continue;
+      // 보호 노드는 요소별 고유 식별자를 사용하므로 공유하지 않음.
+      if (!block.protectedNodes.length) {
+        const cached = translationCache.get(block.sourceKey);
+        if (cached) {
+          applyResult(block, cached, false);
+          continue;
+        }
+        const pending = sharedBlocks.get(block.sourceKey);
+        if (pending) {
+          pending.copies.push(block);
+          continue;
+        }
+        block.copies = [block];
+        sharedBlocks.set(block.sourceKey, block);
+      }
+      unique.push(block);
     }
+    for (const batch of makeBatches(unique)) jobs.push({ blocks: batch, retryMissing: true });
+    drainJobs();
+    renderProgress();
   }
 
   /**
@@ -1069,7 +1142,8 @@
   function renderProgress() {
     if (lastToastKind === "error" && !active) return;
     pruneFailedBlocks();
-    if (inFlightBatches > 0 || pendingReapplies > 0) {
+    if (translatedBlockCount > 0 && firstAppliedMs === null) firstAppliedMs = performance.now() - startedAtMs;
+    if (inFlightBatches > 0 || pendingReapplies > 0 || jobs.length || pendingBlocks.size) {
       showToast(
         `번역 중… 요청 ${inFlightBatches}개, 화면 적용 ${pendingReapplies}개 대기, ` +
           `${translatedBlockCount.toLocaleString()}개 블록 완료`,
@@ -1083,9 +1157,83 @@
           "error",
         );
       } else {
-        showToast(`번역 완료 (${translatedBlockCount.toLocaleString()}개 블록)`, "info");
+        const total = (performance.now() - startedAtMs) / 1000;
+        showToast(`번역 완료 (${translatedBlockCount.toLocaleString()}개 블록) / 첫 적용 ${(firstAppliedMs / 1000).toFixed(2)}초 / 세션 ${total.toFixed(2)}초`, "info");
       }
     }
+  }
+
+  function applyResult(block, html, cacheable) {
+    // 비어 있거나 문자열이 아닌 응답은 원문 유지(병합/누락 아티팩트 방어).
+    if (typeof html === "string" && html.trim() !== "") {
+      const target = resolveCurrentBlock(block);
+      const restored = restoreProtectedHtml(html, block.protectedNodes, block.protectedId);
+      if (restored && target) {
+        const translatedText = normalizeBlockText(restored.textContent);
+        const translatedHtml =
+          block.protectedNodes.length === 0 ? fragmentToHtml(restored) : "";
+        if (
+          block.protectedNodes.length === 0 &&
+          translatedText &&
+          isStableOverlayTarget(target)
+        ) {
+          if (!applyTranslationOverlay(target, translatedText, translatedHtml)) {
+            queuedBlocks.delete(block.el);
+            markBlockFailed(block.el);
+            return;
+          }
+          if (cacheable) remember(overlayTranslationCache, block.sourceKey, {
+            text: translatedText,
+            html: translatedHtml,
+          });
+          appliedBlockStates.set(
+            target,
+            createAppliedState(target, block.sourceText, translatedText, translatedHtml, true, block.sourceKey),
+          );
+        } else {
+          target.replaceChildren(restored);
+          if (block.protectedNodes.length === 0 && translatedText) {
+            appliedBlockStates.set(
+              target,
+              createAppliedState(
+                target,
+                block.sourceText,
+                translatedText,
+                translatedHtml,
+                false,
+                block.sourceKey,
+              ),
+            );
+          }
+        }
+      } else {
+        const sourceChanged = block.el.isConnected && !matchesPreparedBlock(block.el, block);
+        logError("content/translateBatch", "translation target or placeholders are invalid; keeping original", {
+          targetFound: Boolean(target),
+          placeholdersValid: Boolean(restored),
+          sourceChanged,
+          sourceText: block.sourceText,
+          segment: block.html,
+          translation: html,
+        });
+        queuedBlocks.delete(block.el);
+        if (sourceChanged) {
+          markBlockApplied(block.el);
+          scheduleScan(block.el);
+          return;
+        }
+        markBlockFailed(block.el);
+        return;
+      }
+    } else {
+      queuedBlocks.delete(block.el);
+      markBlockFailed(block.el);
+      return;
+    }
+    markBlockApplied(block.el);
+    translatedBlocks.add(block.el);
+    translatedBlockCount++;
+    if (cacheable) remember(translationCache, block.sourceKey, html);
   }
 
   /**
@@ -1093,24 +1241,25 @@
    *
    * @param {Array<{el: Element, html: string, protectedNodes: Element[], protectedId: string}>} blocks
    *   이 배치에 속한 준비된 번역 블록 배열.
-  * @param {boolean} [retryMissing] - 누락·빈 응답 블록을 한 번 재요청할지 여부.
-  * @param {boolean} [isRetry] - 누락 세그먼트 재요청인지 여부.
+   * @param {boolean} [retryMissing] - 누락 블록을 한 번 재요청할지 여부.
    */
-  async function translateBatch(blocks, retryMissing = true, isRetry = false) {
+  async function translateBatch(blocks, retryMissing = true) {
+    const requestSession = session;
     // 제외 태그 하위 트리가 플레이스홀더로 축약된 HTML을 전송함.
     const segments = blocks.map((block) => block.html);
     const startedAt = performance.now();
     log("content/translateBatch", `sending ${segments.length} segments`, segments);
 
-    // 최상위 호출만 진행 카운트에 반영함(누락 세그먼트 재요청은 같은 배치의 연장).
-    if (!isRetry) inFlightBatches++;
+    inFlightBatches++;
     renderProgress();
 
     try {
       let resp;
       try {
         resp = await chrome.runtime.sendMessage({ type: "translate-batch", segments });
+        if (session !== requestSession) return;
       } catch (err) {
+        if (session !== requestSession) return;
         // 서비스 워커 미응답 등
         const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
         logError("content/translateBatch", `sendMessage failed: ${err.message}`);
@@ -1124,10 +1273,7 @@
         logError("content/translateBatch", `provider error: ${reason}`, { segments });
         if (resp?.errorCode === "no_usable_translations") {
           // 재시도 후에도 번역이 없으면 이 배치만 실패 처리하고 페이지 번역은 계속함.
-          blocks.forEach((block) => {
-            queuedBlocks.delete(block.el);
-            markBlockFailed(block.el);
-          });
+          blocks.forEach(failGroup);
           showToast("재시도 후에도 번역 결과가 없어 이 부분을 건너뛰고 계속합니다.");
           return;
         }
@@ -1156,7 +1302,7 @@
           }`,
           { segments, translations },
         );
-        blocks.forEach((block) => markBlockFailed(block.el));
+        blocks.forEach(failGroup);
         showToast("번역 응답 형식이 올바르지 않습니다(이 부분은 건너뜁니다).", "error");
         return;
       }
@@ -1167,81 +1313,10 @@
         const html = translations[i];
         if (missingIndexSet.has(i)) {
           if (retryMissing) missingBlocks.push(block);
-          else {
-            queuedBlocks.delete(block.el);
-            markBlockFailed(block.el);
-          }
+          else failGroup(block);
           return;
         }
-        // 비어 있거나 문자열이 아닌 응답은 원문 유지(병합/누락 아티팩트 방어).
-        if (typeof html === "string" && html.trim() !== "") {
-          const target = resolveCurrentBlock(block);
-          const restored = restoreProtectedHtml(html, block.protectedNodes, block.protectedId);
-          if (restored && target) {
-            const translatedText = normalizeBlockText(restored.textContent);
-            const translatedHtml =
-              block.protectedNodes.length === 0 ? fragmentToHtml(restored) : "";
-            if (
-              block.protectedNodes.length === 0 &&
-              translatedText &&
-              isStableOverlayTarget(target)
-            ) {
-              if (!applyTranslationOverlay(target, translatedText, translatedHtml)) {
-                queuedBlocks.delete(block.el);
-                markBlockFailed(block.el);
-                return;
-              }
-              overlayTranslationCache.set(block.sourceKey, {
-                text: translatedText,
-                html: translatedHtml,
-              });
-              appliedBlockStates.set(
-                target,
-                createAppliedState(target, block.sourceText, translatedText, translatedHtml, true, block.sourceKey),
-              );
-            } else {
-              target.replaceChildren(restored);
-              if (block.protectedNodes.length === 0 && translatedText) {
-                appliedBlockStates.set(
-                  target,
-                  createAppliedState(
-                    target,
-                    block.sourceText,
-                    translatedText,
-                    translatedHtml,
-                    false,
-                    block.sourceKey,
-                  ),
-                );
-              }
-            }
-          } else {
-            const sourceChanged = block.el.isConnected && !matchesPreparedBlock(block.el, block);
-            logError("content/translateBatch", "translation target or placeholders are invalid; keeping original", {
-              targetFound: Boolean(target),
-              placeholdersValid: Boolean(restored),
-              sourceChanged,
-              sourceText: block.sourceText,
-              segment: block.html,
-              translation: html,
-            });
-            queuedBlocks.delete(block.el);
-            if (sourceChanged) {
-              markBlockApplied(block.el);
-              scheduleScan();
-              return;
-            }
-            markBlockFailed(block.el);
-            return;
-          }
-        } else {
-          queuedBlocks.delete(block.el);
-          markBlockFailed(block.el);
-          return;
-        }
-        markBlockApplied(block.el);
-        translatedBlocks.add(block.el);
-        translatedBlockCount++;
+        finishGroup(block, (item, current) => applyResult(item, html, current));
       });
 
       log("content/translateBatch", `applied ${translations.length} translations`);
@@ -1250,16 +1325,12 @@
           "content/translateBatch",
           `retrying ${missingBlocks.length} missing translation segments individually`,
         );
-        for (const block of missingBlocks) {
-          if (!active) break;
-          await translateBatch([block], false, true);
-        }
+        for (const block of missingBlocks) jobs.push({ blocks: [block], retryMissing: false });
       }
     } finally {
-      // 최상위 호출이 끝나면 진행 카운트를 줄이고 집계 토스트를 갱신함
-      // (성공·건너뜀·비종료 오류 모두 포함).
-      if (!isRetry) {
+      if (session === requestSession) {
         inFlightBatches--;
+        drainJobs();
         renderProgress();
       }
     }
@@ -1273,6 +1344,8 @@
       return;
     }
     active = true;
+    startedAtMs = performance.now();
+    firstAppliedMs = null;
     // 새 세션 시작 시 진행 집계와 토스트 상태를 초기화함.
     inFlightBatches = 0;
     pendingReapplies = 0;
@@ -1298,7 +1371,7 @@
     emptyCheckTimer = setTimeout(() => {
       emptyCheckTimer = null;
       if (!active) return;
-      scanAndObserve();
+      if (!foundBlockCount) scanAndObserve();
       if (foundBlockCount === 0 && translatedBlockCount === 0) {
         showToast(
           "번역할 텍스트를 찾지 못했습니다(본문이 이미지·캠버스이거나 접근할 수 없는 구조일 수 있음).",
@@ -1311,12 +1384,19 @@
   /** 번역 세션을 중지하고 관찰자를 해제함. 이미 치환된 텍스트는 유지됨. */
   function stopTranslation() {
     active = false;
+    session++;
+    inFlightBatches = 0;
+    jobs.length = 0;
+    queuedBlocks = new WeakSet();
+    clearCaches();
     if (io) { io.disconnect(); io = null; }
     if (mo) { mo.disconnect(); mo = null; }
     if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
     if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
     if (emptyCheckTimer) { clearTimeout(emptyCheckTimer); emptyCheckTimer = null; }
     pendingBlocks.clear();
+    dirtyRoots.clear();
+    dirtyBlocks.clear();
     // WeakSet 은 clear() 가 없어 참조 교체로 초기화함.
     // 다음 세션에서 io.observe 재등록이 정상 동작하도록 관찰 집합을 비움.
     observedEls = new WeakSet();

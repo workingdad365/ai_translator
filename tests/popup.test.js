@@ -77,6 +77,36 @@ async function createPopup(stored = {}, items = [], endpointFetch = async () => 
   };
 }
 
+test("체감 속도를 기본으로 사용하고 세 가지 목적별 배치 설정을 저장하고 복원한다", async () => {
+  const popup = await createPopup();
+  const fields = ["batch-size", "max-chars", "concurrency"];
+  const values = (ui) => fields.map((key) => Number(ui.element(key).value));
+  assert.equal(popup.element("batch-preset").value, "speed");
+  assert.deepEqual(values(popup), [10, 1000, 5]);
+  for (const [preset, expected] of [
+    ["balanced", [15, 1500, 3]], ["cost", [30, 5000, 2]], ["speed", [10, 1000, 5]],
+  ]) {
+    await popup.emit("batch-preset", "change", preset);
+    assert.deepEqual(values(popup), expected);
+    await popup.flush();
+    const reopened = await createPopup(popup.storage);
+    assert.equal(reopened.element("batch-preset").value, preset);
+    assert.deepEqual(values(reopened), expected);
+  }
+});
+
+test("기존 설정을 보존하고 직접 조정한 값과 일치하는 사용 목적을 표시한다", async () => {
+  const popup = await createPopup({ batchSize: 30, maxChars: 5000, concurrency: 3 });
+  assert.equal(popup.element("batch-preset").value, "custom");
+  await popup.emit("concurrency", "input", "2");
+  assert.equal(popup.element("batch-preset").value, "cost");
+  await popup.emit("batch-size", "input", "22");
+  await popup.flush();
+  const reopened = await createPopup(popup.storage);
+  assert.equal(reopened.element("batch-preset").value, "custom");
+  assert.equal(reopened.element("batch-size").value, 22);
+});
+
 test("Claude 선택과 재실행 시 서비스별 API 키·모델을 보존한다", async () => {
   const popup = await createPopup({
     provider: "openai",
@@ -332,6 +362,34 @@ test("모델 조회 도중 서비스를 바꾸면 늦은 응답이 현재 선택
   await request;
   assert.equal(popup.element("model-list").options.length, 0);
   assert.equal(popup.element("provider").value, "openai");
+});
+
+test("OpenRouter에서 조회한 437개 모델을 표시하고 검색과 선택을 지원한다", async () => {
+  const items = Array.from({ length: 437 }, (_, i) => ({ id: `test/m${i}` }));
+  const popup = await createPopup({}, items);
+  await popup.emit("provider", "change", "openrouter");
+  await popup.emit("api-key", "input", "test-key");
+  await popup.emit("fetch-models-button", "click", "");
+  const list = popup.element("model-list");
+  assert.equal(list.hidden, false);
+  assert.equal(list.options.length, 437);
+  assert.ok(list.options.every((option) => option.textContent === option.value && !option.hidden));
+  await popup.emit("model", "input", "M436");
+  assert.deepEqual(list.options.filter((option) => !option.hidden).map((option) => option.value), ["test/m436"]);
+  await popup.emit("model-list", "click", "test/m436");
+  assert.equal(list.hidden, true);
+  assert.equal(popup.element("model").value, "test/m436");
+  await popup.flush();
+  assert.equal(popup.storage.credentials.openrouter.model, "test/m436");
+  await popup.emit("model", "input", "custom/model");
+  assert.equal(list.hidden, true);
+  assert.equal(popup.element("model").value, "custom/model");
+  await popup.emit("model", "input", "");
+  assert.equal(list.hidden, false);
+  assert.ok(list.options.every((option) => !option.hidden));
+  await popup.emit("provider", "change", "openai");
+  assert.equal(list.hidden, true);
+  assert.equal(list.options.length, 0);
 });
 
 test("부분 검색 중에는 콤보박스를 다시 만들지 않고 모델 선택 시에만 추론을 갱신한다", async () => {

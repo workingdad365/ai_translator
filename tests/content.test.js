@@ -16,21 +16,33 @@ function createContent(responses = []) {
       this.parentElement = null;
     }
     getAttribute() { return null; }
+    cloneNode() { return new Element(this.innerHTML); }
+    querySelectorAll() { return []; }
+    replaceChildren(fragment) { this.innerHTML = fragment.textContent; }
     getRootNode() { return {}; }
     closest() { return null; }
   }
   const window = {};
+  const timers = [];
+  const requests = [];
+  let change;
+
   const context = vm.createContext({
-    window, Element, performance,
+    window, Element, performance, document: {}, ShadowRoot: class {},
+    setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout() {},
     location: { hostname: "www.reddit.com" },
     chrome: {
       storage: {
         local: { async get() { return {}; } },
-        onChanged: { addListener() {} },
+        onChanged: { addListener(fn) { change = fn; } },
       },
       runtime: {
         onMessage: { addListener() {} },
-        async sendMessage() { return responses.shift(); },
+        async sendMessage({ segments }) {
+          requests.push([...segments]);
+          return responses.shift();
+        },
       },
     },
   });
@@ -38,13 +50,26 @@ function createContent(responses = []) {
     let cleared = 0;
     let scans = 0;
     clearTranslationOverlay = () => { cleared++; };
-    scheduleScan = () => { scans++; };
+    const originalScan = scheduleScan;
+    scheduleScan = (root) => { scans++; originalScan(root); };
+    const scanned = [];
+    collectBlocks = (el) => scanned.push(el);
+    observeBlocks = () => {};
+    sortByViewportPriority = () => {};
+    isStableOverlayTarget = () => false;
+    restoreProtectedHtml = (html) => ({ textContent: html });
+    fragmentToHtml = (fragment) => fragment.textContent;
+    const stop = stopTranslation;
     renderProgress = () => {};
     showToast = () => {};
     stopTranslation = () => { active = false; };
     active = true;
     window.test = {
-      translateBatch, queuedBlocks, failedBlocks,
+      translateBatch, queuedBlocks, failedBlocks, scanned, stop,
+      queue(...elements) {
+        for (const el of elements) pendingBlocks.add(el);
+        scheduleFlush();
+      },
       get active() { return active; },
       get inFlight() { return inFlightBatches; },
       getBlockSourceKey, matchesPreparedBlock, createAppliedState, handleMutations,
@@ -53,7 +78,7 @@ function createContent(responses = []) {
       get scans() { return scans; },
     };
   })();`), context);
-  return { ...window.test, hooks: window.test, Element };
+  return { ...window.test, hooks: window.test, Element, requests, timers, change };
 }
 
 test("Reddit 목록의 일반 텍스트 캐시를 링크가 있는 상세 본문에 재사용하지 않는다", () => {
@@ -117,4 +142,124 @@ test("오버레이 적용 후 링크가 추가되거나 주소가 바뀌면 원�
     assert.equal(api.translatedBlocks.has(el), false);
     assert.ok(api.hooks.scans > 0);
   }
+});
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("기본 설정은 10개 또는 1000자에서 배치를 나누고 최대 5개를 동시에 보낸다", async () => {
+  const slow = Promise.withResolvers();
+  const api = createContent(Array(7).fill(slow.promise));
+  const texts = [
+    ...Array.from({ length: 10 }, (_, i) => "A" + i),
+    ...Array.from({ length: 6 }, (_, i) => "B".repeat(600) + i),
+  ];
+  api.queue(...texts.map((text) => new api.Element(text)));
+  api.timers.shift().fn();
+  assert.deepEqual(api.requests.map((r) => r.length), [10, 1, 1, 1, 1]);
+  api.stop();
+  slow.resolve({ translations: [] });
+  await settle();
+});
+
+test("새 문단은 이전 응답을 기다리지 않고 빈 요청 슬롯에서 처리한다", async () => {
+  const slow = Promise.withResolvers();
+  const api = createContent([slow.promise, { translations: ["둘"] }]);
+  const first = new api.Element("One");
+  const next = new api.Element("Two");
+  api.queue(first);
+  assert.equal(api.timers[0].ms, 50);
+  api.timers.shift().fn();
+  api.queue(next);
+  api.timers.shift().fn();
+  await settle();
+  assert.equal(next.innerHTML, "둘");
+  assert.equal(api.hooks.inFlight, 1);
+  slow.resolve({ translations: ["하나"] });
+  await settle();
+  assert.equal(first.innerHTML, "하나");
+  assert.equal(api.hooks.inFlight, 0);
+});
+
+test("진행 중인 요청과 완료된 결과를 공유하고 설정 변경 시 캐시를 비운다", async () => {
+  const slow = Promise.withResolvers();
+  const api = createContent([slow.promise, { translations: ["새 번역"] }]);
+  const blocks = Array.from({ length: 5 }, () => new api.Element("Home"));
+  api.queue(blocks[0], blocks[1]);
+  api.timers.shift().fn();
+  api.queue(blocks[2]);
+  api.timers.shift().fn();
+  slow.resolve({ translations: ["홈"] });
+  await settle();
+  api.queue(blocks[3]);
+  api.timers.shift().fn();
+  assert.deepEqual(api.requests, [["Home"]]);
+  assert.ok(blocks.slice(0, 4).every((el) => el.innerHTML === "홈"));
+  api.change({ glossary: { newValue: "Home" } }, "local");
+  api.queue(blocks[4]);
+  api.timers.shift().fn();
+  await settle();
+  assert.equal(blocks[4].innerHTML, "새 번역");
+});
+
+test("누락 재시도는 동시 요청 상한을 지키며 한 번만 실행한다", async () => {
+  const slow = Promise.withResolvers();
+  const api = createContent([
+    { translations: ["", "", ""], missingIndices: [0, 1, 2] },
+    slow.promise, slow.promise, { translations: [""], missingIndices: [0] },
+  ]);
+  api.change({ concurrency: { newValue: 2 } }, "local");
+  const blocks = ["A", "B", "C"].map((s) => new api.Element(s));
+  api.queue(...blocks);
+  api.timers.shift().fn();
+  await settle();
+  assert.equal(api.hooks.inFlight, 2);
+  assert.equal(api.requests.length, 3);
+  slow.resolve({ translations: ["완료"] });
+  await settle();
+  assert.equal(api.requests.length, 4);
+  assert.equal(api.failedBlocks.has(blocks[2]), true);
+  assert.equal(api.hooks.inFlight, 0);
+});
+
+test("동적 변경에서 중첩된 추가 노드의 상위 영역만 탐색한다", () => {
+  const api = createContent();
+  const parent = new api.Element("parent");
+  const child = new api.Element("child");
+  child.parentElement = parent;
+  api.handleMutations([
+    { target: new api.Element("root"), addedNodes: [parent] },
+    { target: parent, addedNodes: [child] },
+  ]);
+  api.timers.shift().fn();
+  assert.deepEqual([...api.scanned], [parent]);
+});
+
+test("중지한 세션에서 늦게 도착한 응답을 적용하지 않는다", async () => {
+  const slow = Promise.withResolvers();
+  const api = createContent([slow.promise]);
+  const el = new api.Element("Home");
+  api.queue(el);
+  api.timers.shift().fn();
+  api.stop();
+  slow.resolve({ translations: ["홈"] });
+  await settle();
+  assert.equal(el.innerHTML, "Home");
+});
+
+test("설정 변경 전에 보낸 응답이 새 설정의 캐시를 덮어쓰지 않는다", async () => {
+  const slow = Promise.withResolvers();
+  const api = createContent([slow.promise, { translations: ["새 번역"] }]);
+  const blocks = Array.from({ length: 3 }, () => new api.Element("Home"));
+  api.queue(blocks[0]);
+  api.timers.shift().fn();
+  api.change({ credentials: { newValue: {} } }, "local");
+  api.queue(blocks[1]);
+  api.timers.shift().fn();
+  await settle();
+  slow.resolve({ translations: ["이전 번역"] });
+  await settle();
+  api.queue(blocks[2]);
+  api.timers.shift().fn();
+  assert.equal(api.requests.length, 2);
+  assert.equal(blocks[2].innerHTML, "새 번역");
 });

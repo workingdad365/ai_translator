@@ -42,10 +42,15 @@ const PROVIDER_META = {
 
 // 저장소 기본값. credentials 는 { [provider]: { apiKey, model } } 구조이며,
 // apiKey/model 최상위 키는 과거 단일 형식과의 하위 호환을 위해서만 읽음.
-const DEFAULT_BATCH_SIZE = 30;
-const DEFAULT_MAX_CHARS = 5000;
+const BATCH_PRESETS = {
+  speed: { batchSize: 10, maxChars: 1000, concurrency: 5 },
+  balanced: { batchSize: 15, maxChars: 1500, concurrency: 3 },
+  cost: { batchSize: 30, maxChars: 5000, concurrency: 2 },
+};
+const DEFAULT_BATCH_SIZE = BATCH_PRESETS.speed.batchSize;
+const DEFAULT_MAX_CHARS = BATCH_PRESETS.speed.maxChars;
 const DEFAULT_TIMEOUT_SEC = 60;
-const DEFAULT_CONCURRENCY = 3;
+const DEFAULT_CONCURRENCY = BATCH_PRESETS.speed.concurrency;
 const AUTO_SAVE_DELAY_MS = 300;
 const DEFAULT_GLOSSARY = [
   "Sam Altman=샘 올트먼",
@@ -95,6 +100,7 @@ const els = {
   tone: document.getElementById("tone"),
   reasoningEffort: document.getElementById("reasoning-effort"),
   glossary: document.getElementById("glossary"),
+  batchPreset: document.getElementById("batch-preset"),
   batchSize: document.getElementById("batch-size"),
   maxChars: document.getElementById("max-chars"),
   concurrency: document.getElementById("concurrency"),
@@ -117,6 +123,13 @@ const els = {
 // 현재 활성 탭의 번역 세션 활성 여부(버튼 표시 상태 결정).
 let translating = false;
 let autoSaveTimer = null;
+
+// 별도 저장 없이 세 입력값으로 사용 목적을 복원함.
+function syncBatchPreset() {
+  els.batchPreset.value = Object.keys(BATCH_PRESETS).find((key) =>
+    Object.entries(BATCH_PRESETS[key]).every(([field, value]) => Number(els[field].value) === value)
+  ) ?? "custom";
+}
 
 /**
  * 배치 크기를 1~100 범위의 정수로 정규화함. 유효하지 않으면 기본값을 반환함.
@@ -254,7 +267,39 @@ function fillCredentialFields(provider) {
 /** 조회된 모델 후보와 조회 상태를 초기화함. */
 function clearModelOptions() {
   els.modelList.replaceChildren();
+  els.modelList.hidden = true;
   notify(els.modelNotice, "");
+}
+
+/** 조회 직후에는 전체 목록을 열고 검색 중에는 일치하는 후보만 표시함. */
+function showModelOptions(query = "") {
+  const list = els.modelList;
+  if (!list.options.length) return;
+  const filter = query.trim().toLowerCase();
+  let count = 0;
+  for (const option of list.options) {
+    option.hidden = !option.value.toLowerCase().includes(filter);
+    if (!option.hidden) count++;
+  }
+  list.selectedIndex = -1;
+  list.hidden = !count;
+  list.scrollTop = 0;
+  notify(els.modelNotice, count
+    ? `전체 ${list.options.length}개 모델 중 ${count}개 표시. 모델명을 입력해 검색하세요.`
+    : "일치하는 모델이 없습니다. 모델 ID를 직접 입력할 수 있습니다.");
+}
+
+function closeModelOptions() {
+  els.modelList.hidden = true;
+  notify(els.modelNotice, "");
+}
+
+function chooseModel() {
+  if (!els.modelList.value) return;
+  els.model.value = els.modelList.value;
+  els.model.focus();
+  closeModelOptions();
+  return handleModelChange({ type: "change" });
 }
 
 /** 라우팅 접미사만 제거하며 :free 등 카탈로그 변형은 보존함. */
@@ -403,7 +448,8 @@ function updateProviderOptions(fetchOptions = true, force = false) {
 }
 
 function handleModelChange(event) {
-  // 입력 중 다른 select를 갱신하면 Chrome의 네이티브 datalist가 닫힐 수 있으므로 확정 시 동기화함.
+  if (event.type === "input") showModelOptions(els.model.value);
+  // 부분 검색 중에는 라우팅 설정을 유지함.
   if (event.type === "change") syncRoutingSelection();
   renderCurrentSelection();
   const model = els.provider.value === "openrouter" ? catalogModelId(els.model.value) : els.model.value.trim();
@@ -550,17 +596,18 @@ async function fetchModelOptions() {
       ...models.map((modelId) => {
         const option = document.createElement("option");
         option.value = modelId;
+        option.textContent = modelId;
+        option.title = modelId;
         return option;
       }),
     );
-    notify(
-      els.modelNotice,
-      models.length > 0
-        ? `${models.length}개 모델을 가져왔습니다. 입력란에서 선택하세요.`
-        : "사용 가능한 모델이 없습니다.",
-      models.length > 0 ? "success" : "error",
-    );
-    if (models.length > 0) els.model.focus();
+    if (models.length) {
+      els.model.focus();
+      showModelOptions();
+    } else {
+      els.modelList.hidden = true;
+      notify(els.modelNotice, "사용 가능한 모델이 없습니다.", "error");
+    }
     await updateProviderOptions(true, true);
   } catch (error) {
     notify(els.modelNotice, error.message || "모델 목록을 가져오지 못했습니다.", "error");
@@ -604,6 +651,7 @@ async function loadSettings() {
   els.batchSize.value = normalizeBatchSize(cfg.batchSize);
   els.maxChars.value = normalizeMaxChars(cfg.maxChars);
   els.concurrency.value = normalizeConcurrency(cfg.concurrency);
+  syncBatchPreset();
   els.timeoutSec.value = normalizeTimeoutSec(cfg.timeoutSec);
   els.debug.checked = Boolean(cfg.debug);
   els.showProgressToast.checked = cfg.showProgressToast !== false;
@@ -669,6 +717,7 @@ async function saveSettings(updateForm = true) {
     els.batchSize.value = batchSize;
     els.maxChars.value = maxChars;
     els.concurrency.value = concurrency;
+    syncBatchPreset();
     els.timeoutSec.value = timeoutSec;
     els.glossary.value = glossary;
   }
@@ -775,7 +824,7 @@ async function stopTranslation() {
  * @returns {string} 표시할 결과 문구(줄바꿈 포함).
  */
 function formatSpeedResult(result) {
-  const seconds = result.elapsedMs / 1000;
+  const seconds = Math.max(result.elapsedMs, 1) / 1000;
   const lines = [];
   const usage = result.usage;
 
@@ -790,7 +839,8 @@ function formatSpeedResult(result) {
     lines.push(`출력 ${(result.outputChars / seconds).toFixed(0)} 자/s`);
   }
 
-  lines.push(`소요 ${seconds.toFixed(1)}초 · 모델 ${result.model}`);
+  lines.push(`배치 ${result.batchCount}개 / 최대 동시 요청 ${result.workerCount}개`);
+  lines.push(`첫 응답 ${(result.firstBatchMs / 1000).toFixed(2)}초 / 전체 ${seconds.toFixed(2)}초 / ${result.model}`);
   lines.push(
     `예문 ${result.segmentCount}줄 / ${result.inputChars.toLocaleString()}자 → 번역 ${result.outputChars.toLocaleString()}자`,
   );
@@ -859,6 +909,32 @@ els.provider.addEventListener("change", () => {
 });
 
 // 모델을 직접 입력/선택하면 요약 표시도 즉시 갱신함.
+els.model.addEventListener("focus", () => showModelOptions());
+els.model.addEventListener("click", () => {
+  if (els.modelList.hidden) showModelOptions();
+});
+els.model.addEventListener("keydown", (event) => {
+  if (event.isComposing || els.modelList.hidden) return;
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    els.modelList.focus();
+    els.modelList.selectedIndex = Array.from(els.modelList.options).findIndex((option) => !option.hidden);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeModelOptions();
+  }
+});
+els.modelList.addEventListener("click", chooseModel);
+els.modelList.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    chooseModel();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    els.model.focus();
+    closeModelOptions();
+  }
+});
 els.model.addEventListener("input", handleModelChange);
 els.model.addEventListener("change", handleModelChange);
 els.openrouterRouting.addEventListener("change", handleRoutingChange);
@@ -871,6 +947,17 @@ els.openrouterProvider.addEventListener("input", () => {
 });
 els.openrouterProvider.addEventListener("change", scheduleAutoSave);
 els.apiKey.addEventListener("change", () => updateProviderOptions(true, true));
+
+els.batchPreset.addEventListener("change", () => {
+  const preset = BATCH_PRESETS[els.batchPreset.value];
+  if (!preset) return;
+  for (const [field, value] of Object.entries(preset)) els[field].value = value;
+  scheduleAutoSave();
+});
+
+for (const field of [els.batchSize, els.maxChars, els.concurrency]) {
+  field.addEventListener("input", syncBatchPreset);
+}
 
 for (const el of [
   els.apiKey,
