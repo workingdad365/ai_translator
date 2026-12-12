@@ -93,6 +93,19 @@ test("완전한 JSON 객체 뒤의 불필요한 닫는 중괄호를 무시한다
   assert.deepEqual(result, [translatedHtml]);
 });
 
+test("첫 번역 문자열이 중간에 잘리면 페이지 재시도용 오류 코드를 반환한다", async () => {
+  const content = '{"translations":{"0":"<advertise-button actioned=\\"\\">' + "x".repeat(15560);
+  await assert.rejects(translateWithContent(content), { code: "invalid_translation_json" });
+});
+
+test("성공 HTTP 응답에 담긴 제공자 오류는 모델 JSON 손상과 구분한다", async (t) => {
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ choices: [{ finish_reason: "error", error: { code: 402, message: "credits" } }] }));
+  const translate = createTranslator({ endpoint: "https://example.test/provider-error", label: "Test" });
+  await assert.rejects(translate({ apiKey: "test", model: "test", segments: ["Home"] }),
+    /API error \(402\): credits/);
+});
+
 test("완성되지 않은 JSON 객체는 복구하지 않는다", async () => {
   const truncatedJson = '{"translations":{"0":"홈"}';
 

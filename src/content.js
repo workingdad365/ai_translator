@@ -87,6 +87,8 @@
   const appliedBlockStates = new WeakMap(); // 적용 HTML과 재렌더 복구 상태
   const overlayTranslationCache = new Map(); // Reddit 소유 DOM 재생성 시 재사용할 {text, html}
   let failedBlocks = new Set(); // 최종적으로 화면 적용에 실패한 블록
+  let skippedSources = new WeakMap();
+  let skippedCount = 0;
   let queuedBlocks = new WeakSet(); // 큐에 이미 담긴 블록 요소(중복 방지)
   let observedEls = new WeakSet(); // IntersectionObserver 로 관찰 중인 블록(세션 중지 시 교체)
   let mutationRoots = new WeakSet(); // MutationObserver 로 감시 중인 문서/ShadowRoot
@@ -848,7 +850,7 @@
   function drainJobs() {
     while (active && jobs.length && inFlightBatches < maxConcurrentBatches) {
       const job = jobs.shift();
-      void translateBatch(job.blocks, job.retryMissing);
+      void translateBatch(job.blocks, job.canRetry);
     }
   }
 
@@ -859,11 +861,25 @@
     for (const item of block.copies || [block]) apply(item, current);
   }
 
-  function failGroup(block) {
+  // 같은 세션에서 동일한 DOM 원문이 재탐색되어도 반복 과금되지 않도록 함.
+  function skipGroup(block) {
     finishGroup(block, (item) => {
       queuedBlocks.delete(item.el);
-      markBlockFailed(item.el);
+      skippedSources.set(item.el, item.sourceKey);
+      skippedCount++;
     });
+  }
+
+  function retryMalformedBatch(blocks, canRetry) {
+    if (!canRetry) {
+      blocks.forEach(skipGroup);
+      return;
+    }
+    // 여러 블록은 두 배치로 나누고 단일 HTML은 구조를 보존한 채 한 번만 재요청함.
+    const mid = Math.ceil(blocks.length / 2);
+    if (!mid) return;
+    jobs.push({ blocks: blocks.slice(0, mid), canRetry: false });
+    if (mid < blocks.length) jobs.push({ blocks: blocks.slice(mid), canRetry: false });
   }
 
   /**
@@ -912,6 +928,10 @@
         queuedBlocks.delete(el);
         continue;
       }
+      if (skippedSources.has(el) && skippedSources.get(el) === getBlockSourceKey(el)) {
+        queuedBlocks.delete(el);
+        continue;
+      }
       const block = prepareBlock(el);
       if (!block) continue;
       // 보호 노드는 요소별 고유 식별자를 사용하므로 공유하지 않음.
@@ -931,7 +951,7 @@
       }
       unique.push(block);
     }
-    for (const batch of makeBatches(unique)) jobs.push({ blocks: batch, retryMissing: true });
+    for (const batch of makeBatches(unique)) jobs.push({ blocks: batch, canRetry: true });
     drainJobs();
     renderProgress();
   }
@@ -1149,13 +1169,15 @@
           `${translatedBlockCount.toLocaleString()}개 블록 완료`,
         "progress",
       );
-    } else if (translatedBlockCount > 0 || failedBlockCount > 0) {
+    } else if (translatedBlockCount > 0 || failedBlockCount > 0 || skippedCount > 0) {
       if (failedBlockCount > 0) {
         showToast(
           `번역 미완료: ${translatedBlockCount.toLocaleString()}개 적용, ` +
             `${failedBlockCount.toLocaleString()}개 미적용`,
           "error",
         );
+      } else if (skippedCount) {
+        showToast(`번역 ${translatedBlockCount}개 적용 / ${skippedCount}개 원문 유지`, "info");
       } else {
         const total = (performance.now() - startedAtMs) / 1000;
         showToast(`번역 완료 (${translatedBlockCount.toLocaleString()}개 블록) / 첫 적용 ${(firstAppliedMs / 1000).toFixed(2)}초 / 세션 ${total.toFixed(2)}초`, "info");
@@ -1241,9 +1263,9 @@
    *
    * @param {Array<{el: Element, html: string, protectedNodes: Element[], protectedId: string}>} blocks
    *   이 배치에 속한 준비된 번역 블록 배열.
-   * @param {boolean} [retryMissing] - 누락 블록을 한 번 재요청할지 여부.
+   * @param {boolean} [canRetry] - 응답 형식 오류 또는 누락 시 한 번 재요청할지 여부.
    */
-  async function translateBatch(blocks, retryMissing = true) {
+  async function translateBatch(blocks, canRetry = true) {
     const requestSession = session;
     // 제외 태그 하위 트리가 플레이스홀더로 축약된 HTML을 전송함.
     const segments = blocks.map((block) => block.html);
@@ -1271,10 +1293,13 @@
       if (!resp || resp.error) {
         const reason = resp?.error ?? "알 수 없는 오류(서비스 워커 무응답)";
         logError("content/translateBatch", `provider error: ${reason}`, { segments });
+        if (resp?.errorCode === "invalid_translation_json" || resp?.errorCode === "output_truncated") {
+          retryMalformedBatch(blocks, canRetry);
+          return;
+        }
         if (resp?.errorCode === "no_usable_translations") {
-          // 재시도 후에도 번역이 없으면 이 배치만 실패 처리하고 페이지 번역은 계속함.
-          blocks.forEach(failGroup);
-          showToast("재시도 후에도 번역 결과가 없어 이 부분을 건너뛰고 계속합니다.");
+          // 제공자 모듈에서 이미 재시도한 응답임.
+          blocks.forEach(skipGroup);
           return;
         }
         if (resp?.errorCode === "timeout" && resp.requestStats) {
@@ -1294,7 +1319,6 @@
 
       const { translations } = resp;
       if (!Array.isArray(translations) || translations.length !== blocks.length) {
-        // 개수 불일치는 세션을 멈추지 않고 이 배치만 건너뜀(다음 배치는 정상일 수 있음).
         logError(
           "content/translateBatch",
           `bad response shape: expected ${blocks.length}, got ${
@@ -1302,8 +1326,7 @@
           }`,
           { segments, translations },
         );
-        blocks.forEach(failGroup);
-        showToast("번역 응답 형식이 올바르지 않습니다(이 부분은 건너뜁니다).", "error");
+        retryMalformedBatch(blocks, canRetry);
         return;
       }
 
@@ -1311,9 +1334,9 @@
       const missingBlocks = [];
       blocks.forEach((block, i) => {
         const html = translations[i];
-        if (missingIndexSet.has(i)) {
-          if (retryMissing) missingBlocks.push(block);
-          else failGroup(block);
+        if (missingIndexSet.has(i) || typeof html !== "string" || !html.trim()) {
+          if (canRetry) missingBlocks.push(block);
+          else skipGroup(block);
           return;
         }
         finishGroup(block, (item, current) => applyResult(item, html, current));
@@ -1325,7 +1348,7 @@
           "content/translateBatch",
           `retrying ${missingBlocks.length} missing translation segments individually`,
         );
-        for (const block of missingBlocks) jobs.push({ blocks: [block], retryMissing: false });
+        for (const block of missingBlocks) jobs.push({ blocks: [block], canRetry: false });
       }
     } finally {
       if (session === requestSession) {
@@ -1353,6 +1376,8 @@
     failedBlockCount = 0;
     foundBlockCount = 0;
     failedBlocks = new Set();
+    skippedSources = new WeakMap();
+    skippedCount = 0;
     lastToastKind = null;
 
     io = new IntersectionObserver(onIntersect, { rootMargin: "200px 0px" });

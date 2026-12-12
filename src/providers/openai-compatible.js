@@ -582,6 +582,9 @@ function extractValidTranslationPrefix(content) {
  * @throws {Error} 사용 가능한 번역 JSON을 찾지 못했을 때.
  */
 export function parseTranslationResponse(content, segments, { debug = false, where = "translation" } = {}) {
+  if (typeof content !== "string") {
+    throw makeError("model response is not text", { code: "invalid_translation_json" });
+  }
   // 응답 전체를 감싼 코드 블록만 제거한다. 번역 문자열 안의 백틱은 보존한다.
   const fenced = content.trim().match(/^```(?:json)?[\t ]*\r?\n([\s\S]*?)\r?\n```$/i);
   if (fenced) {
@@ -629,7 +632,7 @@ export function parseTranslationResponse(content, segments, { debug = false, whe
       const snippet = content ? content.slice(0, 200) : "(empty content)";
       throw makeError(`failed to parse model response as JSON: ${snippet} (length=${content.length}; ${parseError.message})`, {
         retryable: !content,
-        code: !content ? "no_usable_translations" : null,
+        code: !content ? "no_usable_translations" : "invalid_translation_json",
       });
     }
   }
@@ -778,14 +781,21 @@ async function attemptTranslate({ endpoint, headers, bodyStr, label, debug, wher
       { retryable: false },
     );
   }
-  const content = data?.choices?.[0]?.message?.content ?? "";
+  const choice = data?.choices?.[0];
+  const providerError = data?.error ?? choice?.error;
+  if (providerError || choice?.finish_reason === "error") {
+    throw makeError(`${label} API error (${providerError?.code ?? "unknown"}): ${providerError?.message ?? "generation failed"}`);
+  }
+  const content = choice?.message?.content ?? "";
   // OpenRouter 는 라우팅한 상위 모델/공급자를 응답에 담을 수 있어 진단에 유용함.
   // cachedTokens 는 프롬프트 캐싱이 실제로 히트했는지 확인용(입력 토큰 중 캐시에서 읽은 수).
   // 값이 0/undefined 면 미히트(시스템 프롬프트가 최소 캐시 토큰 미만이거나 첫 요청 등).
   logDebug(debug, where, `HTTP 200 in ${Date.now() - startedAt}ms, content length=${content.length}`, {
     routedModel: data?.model,
     provider: data?.provider,
-    finishReason: data?.choices?.[0]?.finish_reason,
+    finishReason: choice?.finish_reason,
+    nativeFinishReason: choice?.native_finish_reason,
+    completionTokens: data?.usage?.completion_tokens,
     promptTokens: data?.usage?.prompt_tokens,
     cachedTokens: data?.usage?.prompt_tokens_details?.cached_tokens,
   });

@@ -60,12 +60,12 @@ function createContent(responses = []) {
     restoreProtectedHtml = (html) => ({ textContent: html });
     fragmentToHtml = (fragment) => fragment.textContent;
     const stop = stopTranslation;
-    renderProgress = () => {};
-    showToast = () => {};
+    const notices = [];
+    showToast = (text, kind) => { notices.push({ text, kind }); lastToastKind = kind; };
     stopTranslation = () => { active = false; };
     active = true;
     window.test = {
-      translateBatch, queuedBlocks, failedBlocks, scanned, stop,
+      translateBatch, queuedBlocks, failedBlocks, scanned, stop, notices, skippedSources,
       queue(...elements) {
         for (const el of elements) pendingBlocks.add(el);
         scheduleFlush();
@@ -92,7 +92,7 @@ test("Reddit 목록의 일반 텍스트 캐시를 링크가 있는 상세 본문
   assert.equal(api.overlayTranslationCache.get(api.getBlockSourceKey(recreated)).text, "링크 포함");
 });
 
-test("번역 결과 없는 배치는 실패 처리하되 페이지 번역과 다음 배치를 유지한다", async () => {
+test("제공자 모듈에서 재시도를 마친 빈 응답은 경고 없이 건너뛴다", async () => {
   const responses = [
     { error: "response has no usable translations (top-level keys: none)", errorCode: "no_usable_translations" },
     { translations: [] },
@@ -102,7 +102,8 @@ test("번역 결과 없는 배치는 실패 처리하되 페이지 번역과 다
   api.queuedBlocks.add(el);
   await api.translateBatch([{ el, html: "Home" }]);
   assert.equal(api.hooks.active, true);
-  assert.equal(api.failedBlocks.has(el), true);
+  assert.equal(api.skippedSources.has(el), true);
+  assert.equal(api.notices.some((notice) => notice.kind === "error"), false);
   assert.equal(api.queuedBlocks.has(el), false);
   assert.equal(api.hooks.inFlight, 0);
   await api.translateBatch([]);
@@ -111,11 +112,15 @@ test("번역 결과 없는 배치는 실패 처리하되 페이지 번역과 다
   assert.equal(api.hooks.inFlight, 0);
 });
 
-test("인증 등 다른 제공자 오류는 기존처럼 페이지 번역을 중단한다", async () => {
-  const api = createContent([{ error: "API error (401)", errorCode: null }]);
-  await api.translateBatch([{ el: new api.Element("Home"), html: "Home" }]);
-  assert.equal(api.hooks.active, false);
-  assert.equal(api.hooks.inFlight, 0);
+test("인증, 크레딧, 호출 제한, 서버 장애 등 제공자 오류는 세션을 중단한다", async () => {
+  for (const status of [400, 401, 402, 403, 429, 500, 503]) {
+    const api = createContent([{ error: `API error (${status})`, errorCode: null }]);
+    await api.translateBatch([{ el: new api.Element("Home"), html: "Home" }]);
+    assert.equal(api.hooks.active, false);
+    assert.equal(api.hooks.inFlight, 0);
+    assert.equal(api.notices.at(-1).kind, "error");
+    assert.equal(api.requests.length, 1);
+  }
 });
 
 test("요청 중 같은 텍스트에 링크가 추가되면 이전 번역의 적용을 거부한다", () => {
@@ -145,6 +150,46 @@ test("오버레이 적용 후 링크가 추가되거나 주소가 바뀌면 원�
 });
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("단일 HTML의 JSON 잘림은 한 번만 재시도하고 이후 문단을 계속 번역한다", async () => {
+  const error = { error: "Unterminated string", errorCode: "invalid_translation_json" };
+  const api = createContent([error, error, { translations: ["다음"] }]);
+  const html = "<advertise-button>" + "x".repeat(15619) + "</advertise-button>";
+  const el = new api.Element(html);
+  api.queue(el);
+  api.timers.shift().fn();
+  await settle();
+  assert.equal(el.innerHTML, html);
+  assert.equal(api.requests.length, 2);
+  assert.equal(api.notices.at(-1).kind, "info");
+  assert.equal(api.hooks.active, true);
+  const next = new api.Element("Next");
+  api.queue(el, next);
+  api.timers.shift().fn();
+  await settle();
+  assert.equal(api.requests.length, 3);
+  assert.equal(next.innerHTML, "다음");
+  assert.ok(api.notices.every(({ kind }) => kind !== "error"));
+});
+
+test("다중 블록 응답 손상은 두 배치로 나누어 동시 요청 한도 안에서 복구한다", async () => {
+  for (const failure of [
+    { error: "invalid", errorCode: "invalid_translation_json" },
+    { error: "max_tokens", errorCode: "output_truncated" },
+    { translations: [] },
+  ]) {
+    const api = createContent([failure, { translations: ["가", "나"] }, { translations: ["다"] }]);
+    api.change({ concurrency: { newValue: 1 } }, "local");
+    const blocks = ["A", "B", "C", "A"].map((text) => new api.Element(text));
+    api.queue(...blocks);
+    api.timers.shift().fn();
+    await settle();
+    assert.deepEqual(api.requests, [["A", "B", "C"], ["A", "B"], ["C"]]);
+    assert.deepEqual(blocks.map((el) => el.innerHTML), ["가", "나", "다", "가"]);
+    assert.ok(api.notices.every(({ kind }) => kind !== "error"));
+    assert.equal(api.hooks.inFlight, 0);
+  }
+});
 
 test("기본 설정은 10개 또는 1000자에서 배치를 나누고 최대 5개를 동시에 보낸다", async () => {
   const slow = Promise.withResolvers();
@@ -217,7 +262,7 @@ test("누락 재시도는 동시 요청 상한을 지키며 한 번만 실행한
   slow.resolve({ translations: ["완료"] });
   await settle();
   assert.equal(api.requests.length, 4);
-  assert.equal(api.failedBlocks.has(blocks[2]), true);
+  assert.equal(api.skippedSources.has(blocks[2]), true);
   assert.equal(api.hooks.inFlight, 0);
 });
 
