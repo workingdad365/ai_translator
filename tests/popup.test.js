@@ -457,8 +457,9 @@ test("모델별 정상 실행 제공자를 식별자로 중복 제거하고 검�
   const popup = await createProviderPopup();
   await popup.emit("model", "input", "test/multi");
   const list = popup.element("openrouter-provider-list");
-  assert.deepEqual(Array.from(list.options, (option) => [option.value, option.label]), [
-    ["deepinfra/turbo", "DeepInfra"], ["groq", "Groq"],
+  assert.equal(list.hidden, false);
+  assert.deepEqual(Array.from(list.options, (option) => [option.value, option.textContent]), [
+    ["deepinfra/turbo", "DeepInfra (deepinfra/turbo)"], ["groq", "Groq (groq)"],
   ]);
   const options = [...list.options];
   for (const value of ["d", "deep", "deepinfra/turbo"]) {
@@ -471,11 +472,42 @@ test("모델별 정상 실행 제공자를 식별자로 중복 제거하고 검�
   assert.equal(popup.element("openrouter-provider").disabled, false);
 });
 
+test("실행 제공자 이름과 식별자로 검색하고 목록에서 선택한 식별자를 저장한다", async () => {
+  const popup = await createProviderPopup(async () => endpointResponse([
+    { tag: "google-vertex/us-east5", provider_name: "Google Cloud", status: 0 },
+    { tag: "groq", provider_name: "Groq", status: 0 },
+  ]));
+  await popup.emit("model", "change", "test/multi");
+  const input = popup.element("openrouter-provider");
+  const list = popup.element("openrouter-provider-list");
+  assert.equal(input.value, "");
+  assert.equal(list.hidden, false);
+  for (const query of ["CLOUD", "US-East5"]) {
+    await popup.emit("openrouter-provider", "input", query);
+    assert.deepEqual(list.options.filter((o) => !o.hidden).map((o) => o.value), ["google-vertex/us-east5"]);
+  }
+  await popup.emit("openrouter-provider-list", "click", "google-vertex/us-east5");
+  assert.equal(list.hidden, true);
+  assert.equal(input.value, "google-vertex/us-east5");
+  await popup.flush();
+  assert.equal(popup.storage.credentials.openrouter.providerSlug, "google-vertex/us-east5");
+  await popup.emit("openrouter-provider", "click", input.value);
+  assert.equal(list.hidden, false);
+  assert.ok(list.options.every((o) => !o.hidden));
+  await popup.emit("openrouter-provider", "input", "");
+  await popup.flush();
+  assert.equal(popup.storage.credentials.openrouter.providerSlug, "");
+  await popup.emit("provider", "change", "openai");
+  assert.equal(list.hidden, true);
+  assert.equal(list.options.length, 0);
+});
+
 test("단일 실행 제공자는 자동 저장하고 제공자 입력만 잠그며 모델 전환 시 해제한다", async () => {
   const popup = await createProviderPopup();
   await popup.emit("model", "input", "test/single");
   assert.equal(popup.element("openrouter-provider").value, "groq");
   assert.equal(popup.element("openrouter-provider").disabled, true);
+  assert.equal(popup.element("openrouter-provider-list").hidden, true);
   assert.notEqual(popup.element("model").disabled, true);
   await popup.flush();
   assert.equal(popup.storage.credentials.openrouter.providerSlug, "groq");

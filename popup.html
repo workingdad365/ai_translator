@@ -57,7 +57,7 @@
               모델 가져오기
             </button>
           </div>
-          <select id="model-list" size="6" aria-label="조회한 모델 목록" hidden></select>
+          <select id="model-list" class="search-results" size="6" aria-label="조회한 모델 목록" hidden></select>
           <p id="model-notice" class="field-notice" role="status" aria-live="polite"></p>
         </div>
 
@@ -72,13 +72,15 @@
           <span class="field-notice">실행 제공자 지정 시 해당 범위에서 적용됩니다. :nitro·:floor는 서비스 티어에 따라 요금이 달라질 수 있습니다.</span>
         </label>
 
-        <label id="openrouter-provider-field" class="field" hidden>
-          <span>OpenRouter 실행 제공자 (Provider slug, 선택)</span>
-          <input id="openrouter-provider" type="text" list="openrouter-provider-list" autocomplete="off"
-                 spellcheck="false" placeholder="예: groq 또는 google-vertex/us-east5">
-          <datalist id="openrouter-provider-list"></datalist>
+        <div id="openrouter-provider-field" class="field" hidden>
+          <span id="provider-label">OpenRouter 실행 제공자 (선택)</span>
+          <input id="openrouter-provider" type="text" aria-labelledby="provider-label"
+                 aria-controls="openrouter-provider-list" autocomplete="off"
+                 spellcheck="false" placeholder="비워 두면 자동 라우팅">
+          <select id="openrouter-provider-list" class="search-results" size="4"
+                  aria-label="조회한 실행 제공자 목록" hidden></select>
           <span id="openrouter-provider-notice" class="field-notice" role="status" aria-live="polite"></span>
-        </label>
+        </div>
 
         <label class="field">
           <span>말투</span>

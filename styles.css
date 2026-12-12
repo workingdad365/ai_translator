@@ -254,18 +254,18 @@ body {
   gap: 8px;
 }
 
-#model-list {
+.field select.search-results {
   margin-top: 6px;
   padding: 4px;
   font-family: inherit;
 }
 
-#model-list option {
+.search-results option {
   padding: 4px 6px;
   border-radius: 4px;
 }
 
-#model-list option:hover {
+.search-results option:hover {
   background: var(--panel);
 }
 

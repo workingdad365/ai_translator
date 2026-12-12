@@ -253,9 +253,7 @@ function fillCredentialFields(provider) {
   els.openrouterProviderField.hidden = provider !== "openrouter";
   providerSelection = selectedModelKey();
   providerRequest = null;
-  els.openrouterProviderList.replaceChildren();
-  els.openrouterProvider.disabled = false;
-  notify(els.openrouterProviderNotice, "");
+  clearProviderOptions();
 
   const meta = PROVIDER_META[provider] || PROVIDER_META[DEFAULT_PROVIDER];
   els.apiKey.placeholder = meta.apiKeyHint;
@@ -271,19 +269,24 @@ function clearModelOptions() {
   notify(els.modelNotice, "");
 }
 
-/** 조회 직후에는 전체 목록을 열고 검색 중에는 일치하는 후보만 표시함. */
-function showModelOptions(query = "") {
-  const list = els.modelList;
-  if (!list.options.length) return;
+/** 후보를 다시 만들지 않고 표시 이름과 식별자로 검색함. */
+function filterOptions(list, query) {
   const filter = query.trim().toLowerCase();
   let count = 0;
   for (const option of list.options) {
-    option.hidden = !option.value.toLowerCase().includes(filter);
+    option.hidden = !option.textContent.toLowerCase().includes(filter);
     if (!option.hidden) count++;
   }
   list.selectedIndex = -1;
   list.hidden = !count;
   list.scrollTop = 0;
+  return count;
+}
+
+function showModelOptions(query = "") {
+  const list = els.modelList;
+  if (!list.options.length) return;
+  const count = filterOptions(list, query);
   notify(els.modelNotice, count
     ? `전체 ${list.options.length}개 모델 중 ${count}개 표시. 모델명을 입력해 검색하세요.`
     : "일치하는 모델이 없습니다. 모델 ID를 직접 입력할 수 있습니다.");
@@ -383,6 +386,37 @@ function updateModelReasoning(reset = false, previous = els.reasoningEffort.valu
   lastReasoningSelection = selection;
 }
 
+function clearProviderOptions() {
+  els.openrouterProviderList.replaceChildren();
+  els.openrouterProviderList.hidden = true;
+  els.openrouterProvider.disabled = false;
+  notify(els.openrouterProviderNotice, "");
+}
+
+function showProviderOptions(query = "") {
+  const list = els.openrouterProviderList;
+  if (list.options.length < 2) return;
+  const count = filterOptions(list, query);
+  list.size = Math.min(5, Math.max(2, count));
+  notify(els.openrouterProviderNotice, count
+    ? `실행 제공자 ${list.options.length}개 중 ${count}개 표시. 이름이나 식별자로 검색하세요.`
+    : "일치하는 제공자가 없습니다. 식별자를 직접 입력할 수 있습니다.");
+}
+
+function closeProviderOptions() {
+  els.openrouterProviderList.hidden = true;
+  notify(els.openrouterProviderNotice, "");
+}
+
+function chooseProvider() {
+  const slug = els.openrouterProviderList.value;
+  if (!slug) return;
+  els.openrouterProvider.value = slug;
+  els.openrouterProvider.focus();
+  closeProviderOptions();
+  scheduleAutoSave();
+}
+
 function updateProviderOptions(fetchOptions = true, force = false) {
   const provider = els.provider.value;
   const model = provider === "openrouter" ? catalogModelId(els.model.value) : els.model.value.trim();
@@ -392,9 +426,7 @@ function updateProviderOptions(fetchOptions = true, force = false) {
     if (selection !== providerSelection) els.openrouterProvider.value = "";
     providerSelection = selection;
     providerRequest = null;
-    els.openrouterProviderList.replaceChildren();
-    els.openrouterProvider.disabled = false;
-    notify(els.openrouterProviderNotice, "");
+    clearProviderOptions();
   }
   if (!fetchOptions || provider !== "openrouter" || !apiKey || !model.includes("/")) return;
   if (providerRequest) return providerRequest.promise;
@@ -425,17 +457,22 @@ function updateProviderOptions(fetchOptions = true, force = false) {
       els.openrouterProviderList.replaceChildren(...slugs.map((slug) => {
         const option = document.createElement("option");
         option.value = slug;
-        option.label = providers.get(slug);
+        const name = providers.get(slug);
+        option.textContent = name && name !== slug ? `${name} (${slug})` : slug;
+        option.title = option.textContent;
         return option;
       }));
       const previous = els.openrouterProvider.value.trim().toLowerCase();
       const validPrevious = slugs.some((slug) => slug === previous || slug.startsWith(`${previous}/`));
       els.openrouterProvider.value = slugs.length === 1 ? slugs[0] : validPrevious ? previous : "";
       els.openrouterProvider.disabled = slugs.length === 1;
-      notify(els.openrouterProviderNotice,
-        slugs.length === 1 ? `${providers.get(slugs[0])} (단일 제공자)` :
-          slugs.length ? `${slugs.length}개 실행 제공자` : "사용 가능한 실행 제공자가 없습니다.",
-        slugs.length ? "success" : "info");
+      if (slugs.length > 1) {
+        showProviderOptions();
+      } else {
+        notify(els.openrouterProviderNotice,
+          slugs.length ? `${providers.get(slugs[0])} (단일 제공자)` : "사용 가능한 실행 제공자가 없습니다.",
+          slugs.length ? "success" : "info");
+      }
       scheduleAutoSave();
     } catch (error) {
       if (!isCurrent()) return;
@@ -908,33 +945,39 @@ els.provider.addEventListener("change", () => {
   return updateProviderOptions();
 });
 
-// 모델을 직접 입력/선택하면 요약 표시도 즉시 갱신함.
-els.model.addEventListener("focus", () => showModelOptions());
-els.model.addEventListener("click", () => {
-  if (els.modelList.hidden) showModelOptions();
-});
-els.model.addEventListener("keydown", (event) => {
-  if (event.isComposing || els.modelList.hidden) return;
-  if (event.key === "ArrowDown") {
-    event.preventDefault();
-    els.modelList.focus();
-    els.modelList.selectedIndex = Array.from(els.modelList.options).findIndex((option) => !option.hidden);
-  } else if (event.key === "Escape") {
-    event.preventDefault();
-    closeModelOptions();
-  }
-});
-els.modelList.addEventListener("click", chooseModel);
-els.modelList.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    chooseModel();
-  } else if (event.key === "Escape") {
-    event.preventDefault();
-    els.model.focus();
-    closeModelOptions();
-  }
-});
+// 두 목록 모두 방향키로 이동하고 Enter로 선택하거나 Escape로 닫음.
+function bindSearchList(input, list, show, close, choose) {
+  input.addEventListener("focus", () => show());
+  input.addEventListener("click", () => {
+    if (list.hidden) show();
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || list.hidden) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      list.focus();
+      list.selectedIndex = Array.from(list.options).findIndex((option) => !option.hidden);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    }
+  });
+  list.addEventListener("click", choose);
+  list.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      choose();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      input.focus();
+      close();
+    }
+  });
+}
+
+bindSearchList(els.model, els.modelList, showModelOptions, closeModelOptions, chooseModel);
+bindSearchList(els.openrouterProvider, els.openrouterProviderList,
+  showProviderOptions, closeProviderOptions, chooseProvider);
 els.model.addEventListener("input", handleModelChange);
 els.model.addEventListener("change", handleModelChange);
 els.openrouterRouting.addEventListener("change", handleRoutingChange);
@@ -944,6 +987,7 @@ els.fetchModels.addEventListener("click", fetchModelOptions);
 els.openrouterProvider.addEventListener("input", () => {
   const normalized = els.openrouterProvider.value.toLowerCase();
   if (els.openrouterProvider.value !== normalized) els.openrouterProvider.value = normalized;
+  showProviderOptions(normalized);
 });
 els.openrouterProvider.addEventListener("change", scheduleAutoSave);
 els.apiKey.addEventListener("change", () => updateProviderOptions(true, true));
