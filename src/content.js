@@ -23,6 +23,8 @@
     "INPUT", "SELECT", "OPTION",
   ]);
   const PROTECTED_SELECTOR = [...PROTECTED_TAGS].map((tag) => tag.toLowerCase()).join(",");
+  const IS_REDDIT = /(^|\.)reddit\.com$/i.test(location.hostname);
+  const REDDIT_AD_SELECTOR = 'advertise-button, [data-part="advertise"]';
   const PROTECTED_ATTR = "data-ai-translator-protected";
   const OVERLAY_ATTR = "data-ai-translator-overlay";
   const OVERLAY_STYLE_ATTR = "data-ai-translator-overlay-style";
@@ -242,9 +244,24 @@
     return true;
   }
 
+  // closest가 Shadow DOM 경계를 넘지 않으므로 호스트의 상위 요소도 확인함.
+  function insideRedditAd(el) {
+    if (!IS_REDDIT) return false;
+    for (let node = el; node; node = node.getRootNode().host) {
+      if (node.closest(REDDIT_AD_SELECTOR)) return true;
+    }
+    return false;
+  }
+
+  // 인라인 광고 버튼을 통째로 감싸는 블록도 전송 대상에서 제외함.
+  function isRedditAdBlock(el) {
+    return IS_REDDIT &&
+      (insideRedditAd(el) || Boolean(el.querySelector(REDDIT_AD_SELECTOR)));
+  }
+
   /** Reddit이 실시간으로 갱신하는 좋아요·댓글 카운터 블록인지 판별함. */
   function isRedditLiveCounterBlock(el) {
-    if (!/(^|\.)reddit\.com$/i.test(location.hostname)) return false;
+    if (!IS_REDDIT) return false;
     return el.matches("faceplate-number") || Boolean(el.querySelector("faceplate-number"));
   }
 
@@ -276,7 +293,7 @@
     if (SKIP_TAGS.has(el.tagName)) return false;
     if (el.isContentEditable) return false;
     if (isTranslateOptOut(el)) return false;
-    if (isRedditLiveCounterBlock(el)) return false;
+    if (isRedditLiveCounterBlock(el) || isRedditAdBlock(el)) return false;
     if (!isLeafBlock(el)) return false; // 블록 자식을 가진 컨테이너는 제외
     const text = el.textContent;
     if (!text || !/\p{L}/u.test(text)) return false; // 문자가 없는 블록 제외
@@ -304,6 +321,8 @@
    * @param {Set<Element>} blocks - 발견한 번역 블록 집합.
    */
   function collectBlocks(root, blocks) {
+    if (root instanceof ShadowRoot && insideRedditAd(root.host)) return;
+    if (root instanceof Element && insideRedditAd(root)) return;
     if (root instanceof Document || root instanceof ShadowRoot) {
       observeMutationRoot(root);
     }
@@ -458,7 +477,7 @@
       let el = mutation.target instanceof Element
         ? mutation.target
         : mutation.target.parentElement;
-      if (el?.closest("faceplate-number") && /(^|\.)reddit\.com$/i.test(location.hostname)) {
+      if (IS_REDDIT && (insideRedditAd(el) || el?.closest("faceplate-number"))) {
         continue;
       }
       if (el === toastEl && toastEl) continue;
@@ -613,7 +632,7 @@
    * @returns {boolean} DOM 치환 대신 오버레이를 바로 사용해야 하면 true.
    */
   function isStableOverlayTarget(el) {
-    if (!/(^|\.)reddit\.com$/i.test(location.hostname)) return false;
+    if (!IS_REDDIT) return false;
     return (
       el.matches("#description.i18n-subreddit-description") ||
       el.matches('[id^="post-title-"]') ||
@@ -924,7 +943,7 @@
     sortByViewportPriority(blocks);
     const unique = [];
     for (const el of blocks) {
-      if (!el.isConnected) {
+      if (!el.isConnected || isRedditAdBlock(el)) {
         queuedBlocks.delete(el);
         continue;
       }
@@ -1292,6 +1311,11 @@
       const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
       if (!resp || resp.error) {
         const reason = resp?.error ?? "알 수 없는 오류(서비스 워커 무응답)";
+        if (resp?.errorCode === "timeout") {
+          log("content/translateBatch", `batch timed out after ${elapsedSec}s; keeping original`, resp.requestStats);
+          blocks.forEach(skipGroup);
+          return;
+        }
         logError("content/translateBatch", `provider error: ${reason}`, { segments });
         if (resp?.errorCode === "invalid_translation_json" || resp?.errorCode === "output_truncated") {
           retryMalformedBatch(blocks, canRetry);
@@ -1302,16 +1326,7 @@
           blocks.forEach(skipGroup);
           return;
         }
-        if (resp?.errorCode === "timeout" && resp.requestStats) {
-          const { segmentCount, charCount, timeoutMs } = resp.requestStats;
-          showToast(
-            `요청 시간 초과 (${elapsedSec}초): ${segmentCount.toLocaleString()}개 블록, ` +
-              `${charCount.toLocaleString()}자 전송, 제한 ${Math.round(timeoutMs / 1000)}초`,
-            "error",
-          );
-        } else {
-          showToast(`번역 오류 (${elapsedSec}초): ${reason}`, "error");
-        }
+        showToast(`번역 오류 (${elapsedSec}초): ${reason}`, "error");
         // 오류가 발생하면 세션을 멈춰 반복 실패/과금을 방지함.
         stopTranslation();
         return;

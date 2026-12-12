@@ -6,7 +6,7 @@ import vm from "node:vm";
 const source = await readFile(new URL("../src/content.js", import.meta.url), "utf8");
 const url = "https://get.crackerbox.app/crackerbox/install/";
 
-function createContent(responses = []) {
+function createContent(responses = [], hostname = "www.reddit.com") {
   class Element {
     constructor(html) {
       this.tagName = "P";
@@ -20,7 +20,12 @@ function createContent(responses = []) {
     querySelectorAll() { return []; }
     replaceChildren(fragment) { this.innerHTML = fragment.textContent; }
     getRootNode() { return {}; }
-    closest() { return null; }
+    closest(selector) {
+      if (selector.includes("advertise-button") && this.tagName === "ADVERTISE-BUTTON") return this;
+      if (selector.includes('[data-part="advertise"]') && this.dataPart === "advertise") return this;
+      return this.parentElement?.closest(selector) ?? null;
+    }
+    querySelector(selector) { return this.child?.closest(selector) ?? null; }
   }
   const window = {};
   const timers = [];
@@ -31,7 +36,7 @@ function createContent(responses = []) {
     window, Element, performance, document: {}, ShadowRoot: class {},
     setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
     clearTimeout() {},
-    location: { hostname: "www.reddit.com" },
+    location: { hostname },
     chrome: {
       storage: {
         local: { async get() { return {}; } },
@@ -150,6 +155,72 @@ test("오버레이 적용 후 링크가 추가되거나 주소가 바뀌면 원�
 });
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("Reddit 광고 버튼과 감싸는 블록, 하위 요소, 재생성된 광고는 전송하지 않는다", async () => {
+  const api = createContent([{ translations: ["본문"] }]);
+  const button = new api.Element("Advertise");
+  button.tagName = "ADVERTISE-BUTTON";
+  const wrapper = new api.Element("<advertise-button>Advertise</advertise-button>");
+  wrapper.child = button;
+  const child = new api.Element("Child");
+  child.parentElement = button;
+  const shadowChild = new api.Element("Tooltip");
+  shadowChild.getRootNode = () => ({ host: button });
+  api.handleMutations([{ target: child }, { target: shadowChild }]);
+  assert.equal(api.timers.length, 0);
+  const post = new api.Element("Post");
+  api.queue(wrapper, button, child, shadowChild, post);
+  api.timers.shift().fn();
+  await settle();
+  for (let i = 0; i < 3; i++) {
+    const recreated = new api.Element("New button " + i);
+    recreated.dataPart = "advertise";
+    api.queue(recreated);
+    api.timers.shift().fn();
+  }
+  assert.deepEqual(api.requests, [["Post"]]);
+  assert.equal(post.innerHTML, "본문");
+});
+
+test("Reddit 이외의 사이트는 동일한 속성을 가진 요소도 번역한다", async () => {
+  const api = createContent([{ translations: ["광고"] }], "notreddit.com");
+  const el = new api.Element("Advertise");
+  el.dataPart = "advertise";
+  api.queue(el);
+  api.timers.shift().fn();
+  await settle();
+  assert.equal(el.innerHTML, "광고");
+});
+
+test("타임아웃은 해당 배치만 원문으로 남기고 대기 중인 요청을 이어서 처리한다", async () => {
+  const api = createContent([
+    { error: "request timed out after 60000ms", errorCode: "timeout",
+      requestStats: { segmentCount: 1, charCount: 4, timeoutMs: 60000 } },
+    { translations: ["다음"] },
+    { translations: ["변경"] },
+  ]);
+  api.change({ concurrency: { newValue: 1 }, batchSize: { newValue: 1 } }, "local");
+  const slow = new api.Element("Slow");
+  const copy = new api.Element("Slow");
+  const next = new api.Element("Next");
+  api.queue(slow, copy, next);
+  api.timers.shift().fn();
+  await settle();
+  assert.equal(api.hooks.active, true);
+  assert.equal(api.hooks.inFlight, 0);
+  assert.equal(next.innerHTML, "다음");
+  assert.equal(slow.innerHTML, "Slow");
+  assert.equal(copy.innerHTML, "Slow");
+  api.queue(slow, copy);
+  api.timers.shift().fn();
+  assert.deepEqual(api.requests, [["Slow"], ["Next"]]);
+  slow.innerHTML = "Changed";
+  api.queue(slow);
+  api.timers.shift().fn();
+  await settle();
+  assert.equal(slow.innerHTML, "변경");
+  assert.ok(api.notices.every(({ kind }) => kind !== "error"));
+});
 
 test("단일 HTML의 JSON 잘림은 한 번만 재시도하고 이후 문단을 계속 번역한다", async () => {
   const error = { error: "Unterminated string", errorCode: "invalid_translation_json" };
