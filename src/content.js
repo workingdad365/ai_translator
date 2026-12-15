@@ -24,6 +24,8 @@
   ]);
   const PROTECTED_SELECTOR = [...PROTECTED_TAGS].map((tag) => tag.toLowerCase()).join(",");
   const IS_REDDIT = /(^|\.)reddit\.com$/i.test(location.hostname);
+  const IS_BLURAY_FORUM = location.hostname === "forum.blu-ray.com";
+  const replyFragments = new WeakSet();
   const REDDIT_AD_SELECTOR = 'advertise-button, [data-part="advertise"]';
   const PROTECTED_ATTR = "data-ai-translator-protected";
   const OVERLAY_ATTR = "data-ai-translator-overlay";
@@ -49,7 +51,7 @@
   function isInlineElement(el) {
     // Reddit처럼 레이아웃 목적으로 p를 display:inline으로 바꾸는 페이지에서도
     // 의미상 독립된 문단은 상위 컨테이너에 합쳐지지 않도록 블록 경계를 유지함.
-    if (SEMANTIC_BLOCK_TAGS.has(el.tagName)) return false;
+    if (SEMANTIC_BLOCK_TAGS.has(el.tagName) || replyFragments.has(el)) return false;
     const display = getComputedStyle(el).display;
     return (
       display === "contents" ||
@@ -362,7 +364,39 @@
     observeBlocks(blocks);
   }
 
+  // 인용 박스 사이에 문단 태그 없이 작성된 답글을 링크와 서식까지 묶어 분리함.
+  function collectReplyFragments(el, blocks) {
+    if (!el.matches('div[id^="post_message_"]') || el.isContentEditable ||
+        isTranslateOptOut(el) || isLeafBlock(el)) return;
+
+    let run = [];
+    function flushRun() {
+      const nodes = run;
+      run = [];
+      if (!nodes.some((node) => /\p{L}/u.test(node.textContent))) return;
+      const span = document.createElement("span");
+      replyFragments.add(span);
+      el.insertBefore(span, nodes[0]);
+      span.append(...nodes);
+      blocks.add(span);
+    }
+
+    for (const node of [...el.childNodes]) {
+      if (node.nodeType === Node.TEXT_NODE ||
+          (node instanceof Element && !SKIP_TAGS.has(node.tagName) && !node.isContentEditable &&
+           !isTranslateOptOut(node) && isInlineElement(node))) {
+        run.push(node);
+      } else {
+        flushRun();
+      }
+    }
+    flushRun();
+  }
+
   function observeBlocks(blocks) {
+    if (IS_BLURAY_FORUM) {
+      for (const el of blocks) collectReplyFragments(el, blocks);
+    }
 
     let hasEagerBlocks = false;
     const before = translatedBlockCount;
