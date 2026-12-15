@@ -14,6 +14,7 @@ const AVAILABLE_PROVIDERS = new Set([
   "claude",
   "openrouter",
   "gemini",
+  "gateway",
 ]);
 
 // 프로바이더별 입력 힌트(placeholder). 지원 프로바이더 추가 시 여기에 등록함.
@@ -38,9 +39,14 @@ const PROVIDER_META = {
     modelHint: "예: gemini-3.1-flash-lite",
     modelsEndpoint: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
   },
+  // 게이트웨이의 모델 목록 주소는 사용자가 입력한 기본 주소로 구성함.
+  gateway: {
+    apiKeyHint: "필요한 경우에만 입력",
+    modelHint: "예: 게이트웨이에 등록한 모델명",
+  },
 };
 
-// 저장소 기본값. credentials 는 { [provider]: { apiKey, model } } 구조이며,
+// 저장소 기본값. credentials 는 { [provider]: { apiKey, model } } 구조이며(gateway 는 baseUrl 추가),
 // apiKey/model 최상위 키는 과거 단일 형식과의 하위 호환을 위해서만 읽음.
 const BATCH_PRESETS = {
   speed: { batchSize: 10, maxChars: 1000, concurrency: 5 },
@@ -86,6 +92,8 @@ let providerRequest = null;
 
 const els = {
   provider: document.getElementById("provider"),
+  gatewayUrlField: document.getElementById("gateway-url-field"),
+  gatewayUrl: document.getElementById("gateway-url"),
   apiKey: document.getElementById("api-key"),
   model: document.getElementById("model"),
   openrouterRoutingField: document.getElementById("openrouter-routing-field"),
@@ -98,6 +106,7 @@ const els = {
   fetchModels: document.getElementById("fetch-models-button"),
   modelNotice: document.getElementById("model-notice"),
   tone: document.getElementById("tone"),
+  reasoningField: document.getElementById("reasoning-field"),
   reasoningEffort: document.getElementById("reasoning-effort"),
   glossary: document.getElementById("glossary"),
   batchPreset: document.getElementById("batch-preset"),
@@ -193,6 +202,53 @@ function normalizeTimeoutSec(value) {
 }
 
 /**
+ * 게이트웨이 주소를 API 기본 주소로 정규화함. 경로가 없으면 /v1 을 붙이고,
+ * 전체 엔드포인트를 입력한 경우 /chat/completions 또는 /models 를 제거함.
+ *
+ * @param {*} value - 사용자가 입력한 주소.
+ * @returns {string} 정규화된 주소. http(s) 주소가 아니거나 계정 정보가 포함되면 빈 문자열.
+ */
+function normalizeGatewayUrl(value) {
+  let url;
+  try {
+    url = new URL(String(value ?? "").trim());
+  } catch {
+    return "";
+  }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return "";
+  const path = url.pathname.replace(/\/+$/, "").replace(/\/(?:chat\/completions|models)$/, "");
+  return `${url.origin}${path || "/v1"}`;
+}
+
+/**
+ * 번역 요청에 필요한 설정 중 누락된 항목의 안내 문구를 반환함.
+ *
+ * @param {{provider: string, apiKey?: string, model?: string, baseUrl?: string}} cfg - 검사할 설정.
+ * @returns {string} 안내 문구. 누락이 없으면 빈 문자열.
+ */
+function missingSettingMessage({ provider, apiKey, model, baseUrl }) {
+  if (provider === "gateway") {
+    if (!normalizeGatewayUrl(baseUrl)) return "http:// 또는 https://로 시작하는 게이트웨이 주소를 입력하세요.";
+  } else if (!apiKey) {
+    return "API 키를 먼저 입력하세요.";
+  }
+  return model ? "" : "모델명을 먼저 입력하세요.";
+}
+
+/**
+ * 게이트웨이 호스트의 접근 권한을 요청함. 이미 허용된 경우 즉시 완료됨.
+ * 권한 창이 열리면 팝업이 닫힐 수 있으므로 설정을 저장한 뒤 호출해야 함.
+ *
+ * @param {string} baseUrl - 정규화된 게이트웨이 주소.
+ * @throws {Error} 사용자가 권한을 거부했을 때.
+ */
+async function requestGatewayPermission(baseUrl) {
+  const { protocol, hostname } = new URL(baseUrl);
+  const granted = await chrome.permissions.request({ origins: [`${protocol}//${hostname}/*`] });
+  if (!granted) throw new Error("게이트웨이 주소의 접근 권한이 허용되지 않았습니다.");
+}
+
+/**
  * 알림 메시지를 표시함.
  *
  * @param {HTMLElement} target - 메시지를 표시할 요소.
@@ -248,6 +304,9 @@ function fillCredentialFields(provider) {
   const cred = credentials[provider] || {};
   els.apiKey.value = cred.apiKey || "";
   els.model.value = cred.model || "";
+  els.gatewayUrl.value = provider === "gateway" ? cred.baseUrl || "" : "";
+  els.gatewayUrlField.hidden = provider !== "gateway";
+  els.reasoningField.hidden = provider === "gateway";
   syncRoutingSelection();
   els.openrouterProvider.value = provider === "openrouter" ? cred.providerSlug || "" : "";
   els.openrouterProviderField.hidden = provider !== "openrouter";
@@ -544,7 +603,9 @@ function findModelArray(value, depth = 0) {
 async function fetchModelList(endpoint, headers) {
   const response = await fetch(endpoint, { headers });
   if (!response.ok) {
-    throw new Error(`모델 목록 요청 실패 (HTTP ${response.status})`);
+    const error = new Error(`모델 목록 요청 실패 (HTTP ${response.status})`);
+    error.status = response.status;
+    throw error;
   }
 
   const raw = await response.text();
@@ -570,9 +631,13 @@ async function fetchModelList(endpoint, headers) {
  *
  * @param {string} provider - 조회할 프로바이더 키.
  * @param {string} apiKey - 모델 목록 조회에 사용할 API 키.
+ * @param {string} [baseUrl] - 정규화된 게이트웨이 주소(gateway 전용).
  * @returns {Promise<{raw: string, models: string[], reasoningByModel: object}>} 정렬된 모델 목록과 메타데이터.
  */
-async function requestModels(provider, apiKey) {
+async function requestModels(provider, apiKey, baseUrl) {
+  if (provider === "gateway") {
+    return fetchModelList(`${baseUrl}/models`, apiKey ? { Authorization: `Bearer ${apiKey}` } : {});
+  }
   const meta = PROVIDER_META[provider];
   if (!meta?.modelsEndpoint) throw new Error("이 프로바이더는 모델 조회를 지원하지 않습니다.");
 
@@ -610,9 +675,13 @@ async function requestModels(provider, apiKey) {
 async function fetchModelOptions() {
   const provider = els.provider.value;
   const apiKey = els.apiKey.value.trim();
-  if (!apiKey) {
-    notify(els.modelNotice, "API 키를 먼저 입력하세요.", "error");
-    els.apiKey.focus();
+  const isGateway = provider === "gateway";
+  const baseUrl = isGateway ? normalizeGatewayUrl(els.gatewayUrl.value) : "";
+  // 모델은 조회 후 선택하므로 주소와 API 키만 확인함.
+  const missing = missingSettingMessage({ provider, apiKey, baseUrl, model: "pending" });
+  if (missing) {
+    notify(els.modelNotice, missing, "error");
+    (isGateway ? els.gatewayUrl : els.apiKey).focus();
     return;
   }
 
@@ -621,12 +690,17 @@ async function fetchModelOptions() {
   notify(els.modelNotice, "모델 목록을 조회하고 있습니다.");
 
   try {
-    const { models, reasoningByModel } = await requestModels(provider, apiKey);
+    if (isGateway) {
+      await saveSettings();
+      await requestGatewayPermission(baseUrl);
+    }
+    const { models, reasoningByModel } = await requestModels(provider, apiKey, baseUrl);
     if (provider === "openrouter") {
       await chrome.storage.local.set({ openrouterModelReasoning: reasoningByModel });
       openrouterModelReasoning = reasoningByModel;
     }
     if (els.provider.value !== provider || els.apiKey.value.trim() !== apiKey) return;
+    if (isGateway && normalizeGatewayUrl(els.gatewayUrl.value) !== baseUrl) return;
     updateModelReasoning(true);
     scheduleAutoSave();
     els.modelList.replaceChildren(
@@ -647,6 +721,12 @@ async function fetchModelOptions() {
     }
     await updateProviderOptions(true, true);
   } catch (error) {
+    // 게이트웨이는 API 키 없이 요청할 수 있으므로 서버가 인증을 요구할 때 입력을 안내함.
+    if (isGateway && !apiKey && error.status === 401) {
+      notify(els.modelNotice, "이 게이트웨이는 API 키가 필요합니다. API 키를 입력한 뒤 다시 시도하세요.", "error");
+      els.apiKey.focus();
+      return;
+    }
     notify(els.modelNotice, error.message || "모델 목록을 가져오지 못했습니다.", "error");
   } finally {
     els.fetchModels.disabled = false;
@@ -662,6 +742,9 @@ function captureShownCredentials() {
     model: els.model.value.trim(),
     ...(shownProvider === "openrouter"
       ? { providerSlug: els.openrouterProvider.value.trim() }
+      : {}),
+    ...(shownProvider === "gateway"
+      ? { baseUrl: normalizeGatewayUrl(els.gatewayUrl.value) || els.gatewayUrl.value.trim() }
       : {}),
   };
 }
@@ -701,7 +784,7 @@ async function loadSettings() {
 
   // 선택 프로바이더의 키/모델이 비어 있으면 설정 영역을 펼쳐 입력을 유도함.
   const cred = credentials[provider] || {};
-  if (!cred.apiKey || !cred.model) {
+  if (missingSettingMessage({ ...cred, provider })) {
     els.settings.open = true;
   }
   await updateProviderOptions();
@@ -731,7 +814,7 @@ async function refreshStatus() {
  * 현재 폼 값을 저장소에 저장함. API 키/모델은 선택된 프로바이더별로 저장함.
  *
  * @param {boolean} [updateForm] - 정규화한 값을 입력 폼에도 반영할지 여부.
- * @returns {Promise<{provider: string, apiKey: string, model: string}>}
+ * @returns {Promise<{provider: string, apiKey: string, model: string, baseUrl: string}>}
  *   선택된 프로바이더의 검증용 설정값(번역 시작 전 필수값 확인에 사용).
  */
 async function saveSettings(updateForm = true) {
@@ -757,6 +840,7 @@ async function saveSettings(updateForm = true) {
     syncBatchPreset();
     els.timeoutSec.value = timeoutSec;
     els.glossary.value = glossary;
+    if (provider === "gateway") els.gatewayUrl.value = credentials.gateway.baseUrl;
   }
 
   await chrome.storage.local.set({
@@ -774,7 +858,12 @@ async function saveSettings(updateForm = true) {
   });
 
   const cred = credentials[provider] || {};
-  return { provider, apiKey: cred.apiKey || "", model: cred.model || "" };
+  return {
+    provider,
+    apiKey: cred.apiKey || "",
+    model: cred.model || "",
+    baseUrl: cred.baseUrl || "",
+  };
 }
 
 /** 변경된 설정을 짧게 모아 저장함. 연속 입력 시 불필요한 저장 요청을 줄임. */
@@ -804,15 +893,19 @@ function flushAutoSave() {
  */
 async function startTranslation() {
   const cfg = await saveSettings();
-  if (!cfg.apiKey) {
+  const missing = missingSettingMessage(cfg);
+  if (missing) {
     els.settings.open = true;
-    notify(els.notice, "API 키를 먼저 입력하세요.", "error");
+    notify(els.notice, missing, "error");
     return;
   }
-  if (!cfg.model) {
-    els.settings.open = true;
-    notify(els.notice, "모델명을 먼저 입력하세요.", "error");
-    return;
+  if (cfg.provider === "gateway") {
+    try {
+      await requestGatewayPermission(cfg.baseUrl);
+    } catch (error) {
+      notify(els.notice, error.message, "error");
+      return;
+    }
   }
 
   const tab = await getActiveTab();
@@ -895,12 +988,9 @@ function formatSpeedResult(result) {
  */
 async function runSpeedTest() {
   const cfg = await saveSettings();
-  if (!cfg.apiKey) {
-    notify(els.speedNotice, "API 키를 먼저 입력하세요.", "error");
-    return;
-  }
-  if (!cfg.model) {
-    notify(els.speedNotice, "모델명을 먼저 입력하세요.", "error");
+  const missing = missingSettingMessage(cfg);
+  if (missing) {
+    notify(els.speedNotice, missing, "error");
     return;
   }
 
@@ -909,6 +999,7 @@ async function runSpeedTest() {
   notify(els.speedNotice, "예문을 번역하며 측정 중입니다. 팝업을 닫지 마세요.");
 
   try {
+    if (cfg.provider === "gateway") await requestGatewayPermission(cfg.baseUrl);
     const result = await chrome.runtime.sendMessage({ type: "speed-test" });
     if (!result) throw new Error("백그라운드에서 응답이 없습니다.");
     if (result.error) {
@@ -991,6 +1082,7 @@ els.openrouterProvider.addEventListener("input", () => {
 });
 els.openrouterProvider.addEventListener("change", scheduleAutoSave);
 els.apiKey.addEventListener("change", () => updateProviderOptions(true, true));
+els.gatewayUrl.addEventListener("change", clearModelOptions);
 
 els.batchPreset.addEventListener("change", () => {
   const preset = BATCH_PRESETS[els.batchPreset.value];
@@ -1004,6 +1096,7 @@ for (const field of [els.batchSize, els.maxChars, els.concurrency]) {
 }
 
 for (const el of [
+  els.gatewayUrl,
   els.apiKey,
   els.model,
   els.openrouterProvider,

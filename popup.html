@@ -39,7 +39,15 @@
             <option value="claude">Claude</option>
             <option value="gemini">Gemini</option>
             <option value="openrouter">OpenRouter</option>
+            <option value="gateway">LLM Gateway (LiteLLM 등)</option>
           </select>
+        </label>
+
+        <label id="gateway-url-field" class="field" hidden>
+          <span>게이트웨이 주소 (OpenAI 호환 API)</span>
+          <input id="gateway-url" type="url" autocomplete="off" spellcheck="false"
+                 placeholder="예: https://litellm.example.com/v1">
+          <span class="field-notice">경로를 생략하면 /v1을 사용합니다. 추론 강도는 가장 낮은 값으로 자동 설정됩니다.</span>
         </label>
 
         <label class="field">
@@ -91,7 +99,7 @@
           </select>
         </label>
 
-        <label class="field">
+        <label id="reasoning-field" class="field">
           <span>추론 강도 (reasoning · 낮을수록 빠름)</span>
           <select id="reasoning-effort">
             <option value="none">없음 (권장 · 추론 비활성 · 가장 빠름)</option>

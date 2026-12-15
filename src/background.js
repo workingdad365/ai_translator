@@ -8,6 +8,7 @@ import { translateSegments as openaiTranslate } from "./providers/openai.js";
 import { translateSegments as claudeTranslate } from "./providers/claude.js";
 import { translateSegments as openrouterTranslate } from "./providers/openrouter.js";
 import { translateSegments as geminiTranslate } from "./providers/gemini.js";
+import { translateSegments as gatewayTranslate } from "./providers/gateway.js";
 
 // 프로바이더 레지스트리. 향후 확장 시 이 객체에 항목을 추가함.
 // 각 프로바이더는 translateSegments({ apiKey, model, segments, tone, glossary })
@@ -17,6 +18,7 @@ const PROVIDERS = {
   claude: claudeTranslate,
   openrouter: openrouterTranslate,
   gemini: geminiTranslate,
+  gateway: gatewayTranslate,
 };
 
 const DEFAULT_PROVIDER = "openai";
@@ -28,7 +30,7 @@ const DEFAULT_PROVIDER = "openai";
  * 형태로 저장함. 과거 단일 형식(최상위 `apiKey`/`model`)으로 저장된 값은
  * openai 자격증명으로 간주하여 하위 호환함.
  *
- * @returns {Promise<{provider: string, apiKey: string, model: string, providerSlug: string, tone: string, glossary: string, reasoningEffort: string, timeoutMs: number, debug: boolean}>}
+ * @returns {Promise<{provider: string, apiKey: string, model: string, providerSlug: string, baseUrl: string, tone: string, glossary: string, reasoningEffort: string, timeoutMs: number, debug: boolean}>}
  *   선택된 프로바이더의 설정값. tone 은 "banmal"(기본), "jondaenmal", "casual",
  *   reasoningEffort 는 추론 강도("none" 기본 / "minimal" / "low" / "default"),
  *   timeoutMs 는 요청 타임아웃(ms, 기본 60000), debug 는 상세 로그 여부.
@@ -73,6 +75,7 @@ async function getSettings() {
     apiKey,
     model,
     providerSlug: provider === "openrouter" ? String(cred.providerSlug || "").trim() : "",
+    baseUrl: provider === "gateway" ? String(cred.baseUrl || "").trim() : "",
     tone: stored.tone || "banmal",
     glossary: stored.glossary || "",
     reasoningEffort: stored.reasoningEffort || "none",
@@ -94,6 +97,7 @@ async function handleTranslate(segments) {
     apiKey,
     model,
     providerSlug,
+    baseUrl,
     tone,
     glossary,
     reasoningEffort,
@@ -101,7 +105,10 @@ async function handleTranslate(segments) {
     debug,
   } = await getSettings();
 
-  if (!apiKey) {
+  if (provider === "gateway" && !baseUrl) {
+    return { error: "게이트웨이 주소가 설정되지 않았습니다. 확장 팝업에서 주소를 입력하세요." };
+  }
+  if (provider !== "gateway" && !apiKey) {
     return { error: "API 키가 설정되지 않았습니다. 확장 팝업에서 키를 입력하세요." };
   }
   if (!model) {
@@ -126,6 +133,7 @@ async function handleTranslate(segments) {
       apiKey,
       model,
       providerSlug,
+      baseUrl,
       segments,
       tone,
       glossary,
@@ -190,9 +198,10 @@ async function loadSpeedTestSegments() {
 // 페이지와 동일한 배치 제한 및 타임아웃으로 예문을 측정함.
 async function handleSpeedTest() {
   const settings = await getSettings();
-  const { provider, apiKey, model, batchSize, maxChars, concurrency } = settings;
+  const { provider, apiKey, model, baseUrl, batchSize, maxChars, concurrency } = settings;
 
-  if (!apiKey) return { error: "API 키가 설정되지 않았습니다." };
+  if (provider === "gateway" && !baseUrl) return { error: "게이트웨이 주소가 설정되지 않았습니다." };
+  if (provider !== "gateway" && !apiKey) return { error: "API 키가 설정되지 않았습니다." };
   if (!model) return { error: "모델이 설정되지 않았습니다." };
 
   const translate = PROVIDERS[provider];

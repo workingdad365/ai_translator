@@ -2,9 +2,9 @@
 
 현재 보고 있는 웹 페이지를 원본 언어와 무관하게 **한국어로 번역**하는 Chrome 확장 프로그램(Manifest V3). 
 
-LLM 프로바이더로 **OpenAI**, **Claude**, **Gemini**, **OpenRouter**를 지원하며, 추후 다른 프로바이더로 확장할 수 있도록 설계함.
+LLM 프로바이더로 **OpenAI**, **Claude**, **Gemini**, **OpenRouter**, **LLM Gateway**(LiteLLM 등)를 지원하며, 추후 다른 프로바이더로 확장할 수 있도록 설계함.
 
-OpenRouter는 OpenAI 호환 Chat Completions API를, Claude는 Anthropic의 **Messages API**를, Gemini는 Google의 **Interactions API**를 사용함.
+OpenRouter와 LLM Gateway는 OpenAI 호환 Chat Completions API를, Claude는 Anthropic의 **Messages API**를, Gemini는 Google의 **Interactions API**를 사용함.
 
 
 
@@ -18,10 +18,11 @@ OpenRouter는 OpenAI 호환 Chat Completions API를, Claude는 Anthropic의 **Me
 - 뷰포트에 보이는 텍스트부터 번역하며, **스크롤로 새 영역이 나타나면 이어서 번역**함(`IntersectionObserver`).
 - 무한 스크롤 등으로 DOM이 동적으로 추가되면 자동으로 감지해 번역함(`MutationObserver`).
 - 사용자가 **API 키**와 **모델명**을 직접 입력함(예: OpenAI `gpt-5.4-mini`, OpenRouter `deepseek/deepseek-v4-flash`, Gemini `gemini-3.1-flash-lite`).
-- **프로바이더별 자격증명 저장**: OpenAI/Claude/Gemini/OpenRouter 각각의 API 키·모델을 따로 저장하며, 프로바이더를 전환하면 해당 프로바이더에 저장한 값이 자동으로 표시됨.
+- **프로바이더별 자격증명 저장**: OpenAI/Claude/Gemini/OpenRouter/LLM Gateway 각각의 API 키·모델을 따로 저장하며, 프로바이더를 전환하면 해당 프로바이더에 저장한 값이 자동으로 표시됨.
 - **OpenRouter 라우팅 옵션**: 모델 아래 선택란에서 기본, 속도 우선(`:nitro`), 가격 우선(`:floor`), 도구 호출 품질 우선(`:exacto`)을 선택함. 선택값은 현재 모델 ID에 반영되어 저장·요청되며, 기존 수동 접미사도 선택란에 표시됨. 라우팅만 변경하면 추론 강도와 실행 제공자 선택을 유지함. `:free` 등 카탈로그 변형은 모델 목록에서 선택하며 메타데이터 조회 시에도 보존함. Batch API용 `:batch` 및 폐기된 접미사는 새 선택 옵션으로 제공하지 않음. `:nitro`·`:floor`는 서비스 티어에 따라 실제 요금이 달라질 수 있음.
 - **Claude 연동**: Anthropic API 키(`sk-ant-...`)와 모델명(예: `claude-haiku-4-5`)을 입력하거나 **모델 가져오기**로 선택함. 말투·용어집·배치 번역·속도 측정을 공통 지원함. 추론 `없음`은 `thinking.type=disabled`, `최소/낮음`은 `thinking.type=adaptive`와 `output_config.effort=low`로 매핑하며, 미지원 모델은 모델 기본값으로 폴백함. `모델 기본값`은 추론 필드를 생략함.
 - **OpenRouter 실행 제공자 지정**: 모델 선택·입력 확정 시 모델별 엔드포인트를 조회하여 정상 상태(`status: 0`)의 실행 제공자 이름과 slug(예: `groq`, `deepinfra/turbo`)를 검색 후보로 표시함. 후보가 하나면 자동 선택하고 실행 제공자 입력란만 비활성화함. 모델 변경 시 이전 제공자 선택을 초기화하며, 팝업을 다시 열거나 모델 목록을 가져오면 제공자 정보를 재조회함. 지정하면 요청의 `provider.only`로 전달하여 해당 실행 제공자로 제한하고, 비워 두면 OpenRouter 자동 라우팅을 사용함. 후보는 API가 보고하는 상태 기준이며 계정별 허용 제공자·데이터 정책에 따라 실제 요청 가능 여부가 달라질 수 있음. 조회 실패 시 직접 입력을 유지함.
+- **LLM Gateway 연동**: LiteLLM처럼 OpenAI 호환 API를 제공하는 게이트웨이의 주소를 직접 입력해 사용함. API 키는 게이트웨이가 요구할 때만 입력하며, 추론 강도는 가장 낮은 값으로 자동 설정함(아래 [LLM Gateway 설정](#llm-gateway-설정) 참고).
 - **말투 선택**: 페이지 전체를 일관된 **반말(기사체)** 또는 **존댓말(합니다체)** 로 번역하거나, **캐주얼체(게시판)** 로 화자마다 다른 격식과 친밀도를 유지함. 캐주얼체는 Reddit 같은 일반 게시판에 맞춰 반말·해요체·합니다체·높은 존칭을 원문의 태도에 따라 선택하되, 과격한 커뮤니티 고유 말투나 불필요한 비속어를 만들지 않음.
 - **추론 강도 조정**: 추론(reasoning) 모델이 번역 전에 사고 과정을 길게 도는 것을 줄임. 없음(기본)/최소/낮음/모델 기본값 중 선택. 프로바이더별로 올바른 형식(OpenAI `reasoning_effort`, OpenRouter `reasoning` 객체, Gemini `generation_config.thinking_level`)만 전송함. Gemini에는 완전 비활성 값이 없어 `없음`을 `minimal`로 매핑하며, 모델이 거부하면 모델 기본값으로 자동 폴백함.
 - **용어집(고정 번역)**: 특정 고유명사·용어를 항상 지정한 번역으로 치환함(예: `Sam Altman=샘 올트먼`). 설정에 저장되어 재사용됨.
@@ -75,6 +76,7 @@ ai_translator/
       claude.js             # Claude Messages API 프로바이더
       openrouter.js         # OpenRouter 프로바이더 (엔드포인트 지정 래퍼)
       gemini.js             # Gemini Interactions API 프로바이더
+      gateway.js            # LLM Gateway 프로바이더 (사용자 지정 주소)
 ```
 
 ### 동작 흐름
@@ -95,7 +97,18 @@ OpenAI 호환(Chat Completions) API라면 `openai-compatible.js` 의 `createTran
 3. `popup.html` 의 프로바이더 `<select>` 에 옵션을 추가하고, `popup.js` 의 `PROVIDER_META` 에 입력 힌트를 등록함.
 4. 프로바이더별 엔드포인트가 페이지가 아닌 서비스 워커에서 호출되므로, `manifest.json` 의 `host_permissions` 에 해당 API 도메인을 추가함.
 
-> API 키와 모델은 프로바이더별로 `chrome.storage.local` 의 `credentials[provider] = { apiKey, model }` 에 저장됨. 과거 단일 형식(최상위 `apiKey`/`model`)으로 저장된 값은 OpenAI 자격증명으로 자동 이관됨.
+> API 키와 모델은 프로바이더별로 `chrome.storage.local` 의 `credentials[provider] = { apiKey, model }` 에 저장됨(LLM Gateway는 `baseUrl` 추가). 과거 단일 형식(최상위 `apiKey`/`model`)으로 저장된 값은 OpenAI 자격증명으로 자동 이관됨.
+
+## LLM Gateway 설정
+
+1. **AI 서비스**에서 **LLM Gateway (LiteLLM 등)**를 선택함.
+2. **게이트웨이 주소**를 입력함(예: `https://litellm.example.com/v1`, `http://localhost:4000`). 경로를 생략하면 `/v1`을 붙이고, `/chat/completions`까지 입력하면 해당 부분을 제거함.
+3. 게이트웨이가 인증을 요구하면 **API 키**를 입력함(예: LiteLLM 가상 키). 비워 두면 `Authorization` 헤더를 보내지 않음.
+4. **모델 가져오기**로 선택하거나 게이트웨이에 등록한 모델명을 직접 입력함.
+
+- 모델 조회, 번역, 속도 측정을 실행할 때 입력한 호스트의 접근 권한만 요청함. 권한 창 때문에 팝업이 닫히면 허용한 뒤 다시 실행함.
+- 추론 강도는 `none`으로 요청함. 거부되면 오류에 표시된 지원 값 중 가장 낮은 값을 사용하고, 지원 값이 표시되지 않으면 `minimal`, `low`, 파라미터 생략 순서로 시도함. 게이트웨이가 값을 오류 없이 무시하면 모델 기본값으로 추론할 수 있음.
+- `http://` 주소는 API 키와 페이지 내용을 암호화하지 않고 전송하므로 로컬 또는 신뢰하는 내부망에서만 사용함.
 
 ## 디버깅
 

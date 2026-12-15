@@ -817,6 +817,8 @@ async function attemptTranslate({ endpoint, headers, bodyStr, label, debug, wher
  *   요청 본문 필드로 변환하는 함수. 프로바이더마다 형식이 달라 주입식으로 받음
  *   (OpenAI: `{reasoning_effort}`, OpenRouter: `{reasoning:{effort,exclude}}`).
  *   null 이면 추론 제어 파라미터를 보내지 않음.
+ * @param {string[]} [config.reasoningFallbacks] - 추론 값이 거부되고 오류에 지원 목록이 없을 때
+ *   순서대로 시도할 값. 모두 거부되거나 미지정이면 추론 파라미터를 생략함.
  * @param {Record<string, *>|((context: {useResponseFormat: boolean, effort: string|null, providerSlug: string}) => Record<string, *>)} [config.extraBody]
  *   프로바이더별 요청 본문 추가 필드 또는 생성 함수. 공통 필드는 덮어쓸 수 없음.
  * @param {boolean} [config.cacheSystemPrompt] - 시스템 프롬프트에 명시적 프롬프트 캐싱
@@ -835,6 +837,7 @@ export function createTranslator({
   extraHeaders = {},
   tokenParam = "max_completion_tokens",
   reasoningParam = null,
+  reasoningFallbacks = [],
   extraBody = null,
   cacheSystemPrompt = false,
   supportsResponseFormat = true,
@@ -843,7 +846,7 @@ export function createTranslator({
    * 텍스트 세그먼트 배열을 한국어로 번역함.
    *
    * @param {object} params - 번역 요청 파라미터.
-   * @param {string} params.apiKey - API 키 (Bearer 토큰).
+   * @param {string} params.apiKey - API 키 (Bearer 토큰). 비어 있으면 인증 헤더를 생략함.
    * @param {string} params.model - 사용할 모델 이름.
    * @param {string[]} params.segments - 번역할 원문 문자열 배열.
   * @param {string} [params.tone] - 번역 말투 키("banmal"|"jondaenmal"|"casual"). 미지정 시 기본 반말.
@@ -872,7 +875,7 @@ export function createTranslator({
     // 프롬프트/헤더/본문은 재시도 간 동일하므로 루프 밖에서 한 번만 구성함.
     const headers = {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
       ...extraHeaders,
     };
     // 배치 크기에 비례해 출력 토큰 상한을 산정함(추론 토큰 포함 함정 대비 여유분 포함).
@@ -996,8 +999,11 @@ export function createTranslator({
         // 추론 값 미지원(400) → 지원 목록에서 가장 낮은 값으로 낮춰(또는 생략) 재시도함.
         // 마찬가지로 재시도 횟수를 소진하지 않고, 확인된 값을 모델별로 캐시함.
         if (err.reasoningUnsupported && !reasoningFallbackDone) {
-          reasoningFallbackDone = true;
-          const next = pickFallbackEffort(err.supportedReasoning, currentEffort);
+          const useFallbacks = !err.supportedReasoning.length && reasoningFallbacks.length > 0;
+          const next = useFallbacks
+            ? reasoningFallbacks[reasoningFallbacks.indexOf(currentEffort) + 1] ?? null
+            : pickFallbackEffort(err.supportedReasoning, currentEffort);
+          reasoningFallbackDone = !useFallbacks || next === null;
           logDebug(
             debug,
             where,

@@ -43,15 +43,22 @@ async function createPopup(stored = {}, items = [], endpointFetch = async () => 
     },
   });
   const storage = structuredClone(stored);
+  const permissions = { granted: true, requests: [] };
+  const requests = [];
   let pendingSave;
   const context = vm.createContext({
     AbortSignal,
+    URL,
     document,
     window: { addEventListener() {} },
     chrome: {
       storage: { local: {
         async get(defaults) { return { ...defaults, ...storage }; },
         async set(values) { Object.assign(storage, structuredClone(values)); },
+      } },
+      permissions: { async request({ origins }) {
+        permissions.requests.push(...origins);
+        return permissions.granted;
       } },
       tabs: { async query() { return []; } },
       runtime: { getManifest() { return { version: "test" }; } },
@@ -60,12 +67,15 @@ async function createPopup(stored = {}, items = [], endpointFetch = async () => 
     clearTimeout() { pendingSave = null; },
     fetch: async (url, options) => url.endsWith("/endpoints")
       ? endpointFetch(url, options)
-      : { ok: true, text: async () => JSON.stringify({ data: items }) },
+      : (requests.push({ url, headers: options.headers }),
+        requests.status
+          ? { ok: false, status: requests.status }
+          : { ok: true, text: async () => JSON.stringify({ data: items }) }),
   });
   vm.runInContext(source, context);
   await new Promise((resolve) => setImmediate(resolve));
   return {
-    storage, select,
+    storage, select, permissions, requests,
     element: (id) => document.getElementById(id),
     run: (code) => vm.runInContext(code, context),
     async emit(id, type, value) {
@@ -580,4 +590,102 @@ test("번역 직전 저장은 진행 중인 엔드포인트 조회와 단일 제
   await selection;
   await save;
   assert.equal(popup.storage.credentials.openrouter.providerSlug, "groq");
+});
+
+test("게이트웨이 주소를 API 기본 주소로 정규화하고 잘못된 주소를 거부한다", async () => {
+  const popup = await createPopup();
+  for (const [input, expected] of [
+    ["https://llm.example.com", "https://llm.example.com/v1"],
+    [" http://localhost:4000/ ", "http://localhost:4000/v1"],
+    ["https://llm.example.com/v1/", "https://llm.example.com/v1"],
+    ["https://llm.example.com/v1/chat/completions", "https://llm.example.com/v1"],
+    ["https://llm.example.com/api/v1/models?x=1#y", "https://llm.example.com/api/v1"],
+    ["llm.example.com", ""],
+    ["localhost:4000", ""],
+    ["ftp://llm.example.com", ""],
+    ["https://user:pass@llm.example.com", ""],
+    ["", ""],
+  ]) {
+    assert.equal(popup.run(`normalizeGatewayUrl(${JSON.stringify(input)})`), expected, input);
+  }
+});
+
+test("게이트웨이 선택 시 전용 주소를 표시하고 추론 강도를 숨기며 저장값을 복원한다", async () => {
+  const popup = await createPopup({
+    reasoningEffort: "low",
+    credentials: { openai: { apiKey: "openai-key", model: "gpt-model" } },
+  });
+  assert.equal(popup.element("gateway-url-field").hidden, true);
+  assert.equal(popup.element("reasoning-field").hidden, false);
+  await popup.emit("provider", "change", "gateway");
+  assert.equal(popup.element("gateway-url-field").hidden, false);
+  assert.equal(popup.element("reasoning-field").hidden, true);
+  assert.equal(popup.element("api-key").value, "");
+  popup.element("model").value = "team-model";
+  await popup.emit("gateway-url", "input", "https://llm.example.com");
+  await popup.flush();
+  assert.equal(popup.element("gateway-url").value, "https://llm.example.com");
+  assert.equal(popup.storage.credentials.gateway.baseUrl, "https://llm.example.com/v1");
+  assert.equal(popup.storage.reasoningEffort, "low");
+  const reopened = await createPopup(popup.storage);
+  assert.equal(reopened.element("gateway-url").value, "https://llm.example.com/v1");
+  assert.notEqual(reopened.element("settings").open, true);
+  await reopened.emit("provider", "change", "openai");
+  assert.equal(reopened.element("reasoning-field").hidden, false);
+  assert.equal(reopened.element("api-key").value, "openai-key");
+  await reopened.run("saveSettings()");
+  assert.equal("baseUrl" in reopened.storage.credentials.openai, false);
+});
+
+test("게이트웨이 모델 조회는 해당 호스트 권한만 요청하고 API 키 없이 동작한다", async () => {
+  const popup = await createPopup({
+    provider: "gateway", credentials: { gateway: { baseUrl: "http://localhost:4000" } },
+  }, [{ id: "team-model" }]);
+  await popup.run("fetchModelOptions()");
+  assert.deepEqual(popup.permissions.requests, ["http://localhost/*"]);
+  assert.equal(popup.requests[0].url, "http://localhost:4000/v1/models");
+  assert.equal("Authorization" in popup.requests[0].headers, false);
+  assert.equal(popup.element("model-list").options[0].value, "team-model");
+  popup.element("api-key").value = "key";
+  await popup.run("fetchModelOptions()");
+  assert.equal(popup.requests[1].headers.Authorization, "Bearer key");
+});
+
+test("게이트웨이 권한이 거부되거나 주소가 잘못되면 요청하지 않고 안내한다", async () => {
+  const popup = await createPopup({
+    provider: "gateway", credentials: { gateway: { model: "m", baseUrl: "https://llm.example.com/v1" } },
+  });
+  popup.permissions.granted = false;
+  await popup.run("fetchModelOptions()");
+  assert.match(popup.element("model-notice").textContent, /권한/);
+  await popup.run("startTranslation()");
+  assert.match(popup.element("notice").textContent, /권한/);
+  await popup.run("runSpeedTest()");
+  assert.match(popup.element("speed-notice").textContent, /권한/);
+  assert.equal(popup.requests.length, 0);
+  popup.element("gateway-url").value = "llm.example.com";
+  await popup.run("startTranslation()");
+  assert.match(popup.element("notice").textContent, /게이트웨이 주소/);
+  assert.equal(popup.permissions.requests.length, 3);
+});
+
+test("게이트웨이가 인증을 요구하면 API 키가 없을 때만 입력을 안내한다", async () => {
+  const popup = await createPopup({
+    provider: "gateway", credentials: { gateway: { baseUrl: "https://llm.example.com/v1" } },
+  });
+  let focused = 0;
+  popup.element("api-key").focus = () => { focused++; };
+  popup.requests.status = 401;
+  await popup.run("fetchModelOptions()");
+  assert.match(popup.element("model-notice").textContent, /API 키가 필요합니다/);
+  assert.equal(focused, 1);
+  assert.equal(popup.element("fetch-models-button").disabled, false);
+  popup.element("api-key").value = "wrong-key";
+  await popup.run("fetchModelOptions()");
+  assert.match(popup.element("model-notice").textContent, /HTTP 401/);
+  popup.element("api-key").value = "";
+  popup.requests.status = 500;
+  await popup.run("fetchModelOptions()");
+  assert.match(popup.element("model-notice").textContent, /HTTP 500/);
+  assert.equal(focused, 1);
 });
