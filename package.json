@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "check": "node --check src/background.js && node --check src/providers/openai-compatible.js && node --check src/providers/openai.js && node --check src/providers/claude.js && node --check src/providers/openrouter.js && node --check src/providers/gemini.js && node --check src/providers/gateway.js && node --check src/content.js && node --check popup.js",
-    "test": "node --test"
+    "test": "node --test",
+    "package": "npm run check && npm test && node scripts/package.mjs"
   }
 }
