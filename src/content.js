@@ -90,7 +90,7 @@
   const translatedBlocks = new WeakSet(); // 번역 완료된 블록 요소
   const appliedBlockStates = new WeakMap(); // 적용 HTML과 재렌더 복구 상태
   const overlayTranslationCache = new Map(); // Reddit 소유 DOM 재생성 시 재사용할 {text, html}
-  let failedBlocks = new Set(); // 최종적으로 화면 적용에 실패한 블록
+  const failedBlocks = new Set(); // 다음 완료 안내에 반영할 미적용 블록
   let skippedSources = new WeakMap();
   let skippedCount = 0;
   let queuedBlocks = new WeakSet(); // 큐에 이미 담긴 블록 요소(중복 방지)
@@ -112,7 +112,6 @@
   let inFlightBatches = 0; // 현재 진행 중인 번역 요청(배치) 수
   let pendingReapplies = 0; // 페이지 재렌더 후 번역문 재적용 대기 수
   let translatedBlockCount = 0; // 현재 세션에서 완료된 블록 수(표시용)
-  let failedBlockCount = 0; // 현재 세션에서 화면 적용에 실패한 블록 수
   let foundBlockCount = 0; // 현재 세션에서 번역 대상으로 판정한 블록 수(0건 안내용)
   let emptyCheckTimer = null; // 번역 대상 0건 안내 확인 타이머
   let io = null; // IntersectionObserver
@@ -583,7 +582,7 @@
                 renderProgress();
               } else {
                 markBlockFailed(overlayTarget);
-                showToast("일부 번역을 화면에 적용하지 못했습니다.", "error");
+                renderProgress();
                 logError("content/handleMutations", "translated block was repeatedly replaced; overlay failed", {
                   tagName: overlayTarget.tagName,
                   id: overlayTarget.id,
@@ -649,14 +648,12 @@
 
   /** @param {Element} el - 화면 적용에 실패한 블록. */
   function markBlockFailed(el) {
-    if (failedBlocks.has(el)) return;
     failedBlocks.add(el);
-    failedBlockCount++;
   }
 
   /** @param {Element} el - 화면 적용에 성공한 블록. */
   function markBlockApplied(el) {
-    if (failedBlocks.delete(el)) failedBlockCount--;
+    failedBlocks.delete(el);
   }
 
   /**
@@ -701,20 +698,19 @@
     };
   }
 
-  /** 현재 화면과 무관해진 동적 요소를 실패 집계에서 제거함. */
-  function pruneFailedBlocks() {
+  /** 작업이 끝날 때 화면에 남은 미적용 블록만 한 번 집계함. */
+  function takeVisibleFailureCount() {
+    let count = 0;
     for (const el of failedBlocks) {
-      const style = el.isConnected ? getComputedStyle(el) : null;
-      if (
-        !el.isConnected ||
-        !normalizeBlockText(el.textContent) ||
-        style.display === "none" ||
-        style.visibility === "hidden"
-      ) {
-        failedBlocks.delete(el);
-        failedBlockCount--;
-      }
+      if (!el.isConnected || !normalizeBlockText(el.textContent) || isRedditAdBlock(el)) continue;
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight &&
+          rect.right > 0 && rect.left < window.innerWidth) count++;
     }
+    failedBlocks.clear();
+    return count;
   }
 
   /**
@@ -1214,7 +1210,6 @@
    */
   function renderProgress() {
     if (lastToastKind === "error" && !active) return;
-    pruneFailedBlocks();
     if (translatedBlockCount > 0 && firstAppliedMs === null) firstAppliedMs = performance.now() - startedAtMs;
     if (inFlightBatches > 0 || pendingReapplies > 0 || jobs.length || pendingBlocks.size) {
       showToast(
@@ -1222,15 +1217,17 @@
           `${translatedBlockCount.toLocaleString()}개 블록 완료`,
         "progress",
       );
-    } else if (translatedBlockCount > 0 || failedBlockCount > 0 || skippedCount > 0) {
+    } else if (translatedBlockCount > 0 || failedBlocks.size > 0 || skippedCount > 0) {
+      const failedBlockCount = takeVisibleFailureCount();
       if (failedBlockCount > 0) {
         showToast(
-          `번역 미완료: ${translatedBlockCount.toLocaleString()}개 적용, ` +
-            `${failedBlockCount.toLocaleString()}개 미적용`,
-          "error",
+          `번역 ${translatedBlockCount.toLocaleString()}개 적용 / 현재 화면 ${failedBlockCount.toLocaleString()}개 미적용`,
+          "info",
         );
       } else if (skippedCount) {
         showToast(`번역 ${translatedBlockCount}개 적용 / ${skippedCount}개 원문 유지`, "info");
+      } else if (!translatedBlockCount) {
+        showToast("현재 화면에 번역할 내용이 없습니다.", "info");
       } else {
         const total = (performance.now() - startedAtMs) / 1000;
         showToast(`번역 완료 (${translatedBlockCount.toLocaleString()}개 블록) / 첫 적용 ${(firstAppliedMs / 1000).toFixed(2)}초 / 세션 ${total.toFixed(2)}초`, "info");
@@ -1422,9 +1419,8 @@
     inFlightBatches = 0;
     pendingReapplies = 0;
     translatedBlockCount = 0;
-    failedBlockCount = 0;
     foundBlockCount = 0;
-    failedBlocks = new Set();
+    failedBlocks.clear();
     skippedSources = new WeakMap();
     skippedCount = 0;
     lastToastKind = null;
@@ -1469,6 +1465,7 @@
     if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
     if (emptyCheckTimer) { clearTimeout(emptyCheckTimer); emptyCheckTimer = null; }
     pendingBlocks.clear();
+    failedBlocks.clear();
     dirtyRoots.clear();
     dirtyBlocks.clear();
     // WeakSet 은 clear() 가 없어 참조 교체로 초기화함.

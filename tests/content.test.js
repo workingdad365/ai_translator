@@ -20,6 +20,9 @@ function createContent(responses = [], hostname = "www.reddit.com") {
     querySelectorAll() { return []; }
     replaceChildren(fragment) { this.innerHTML = fragment.textContent; }
     getRootNode() { return {}; }
+    getBoundingClientRect() {
+      return { top: 10, bottom: 30, left: 10, right: 110, width: 100, height: 20 };
+    }
     closest(selector) {
       if (selector.includes("advertise-button") && this.tagName === "ADVERTISE-BUTTON") return this;
       if (selector.includes('[data-part="advertise"]') && this.dataPart === "advertise") return this;
@@ -27,13 +30,14 @@ function createContent(responses = [], hostname = "www.reddit.com") {
     }
     querySelector(selector) { return this.child?.closest(selector) ?? null; }
   }
-  const window = {};
+  const window = { innerWidth: 1024, innerHeight: 768 };
   const timers = [];
   const requests = [];
   let change;
 
   const context = vm.createContext({
     window, Element, performance, document: {}, ShadowRoot: class {},
+    getComputedStyle: () => ({ display: "block", visibility: "visible" }),
     setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
     clearTimeout() {},
     location: { hostname },
@@ -62,7 +66,7 @@ function createContent(responses = [], hostname = "www.reddit.com") {
     observeBlocks = () => {};
     sortByViewportPriority = () => {};
     isStableOverlayTarget = () => false;
-    restoreProtectedHtml = (html) => ({ textContent: html });
+    restoreProtectedHtml = (html) => html === "invalid-placeholder" ? null : { textContent: html };
     fragmentToHtml = (fragment) => fragment.textContent;
     const stop = stopTranslation;
     const notices = [];
@@ -115,6 +119,29 @@ test("제공자 모듈에서 재시도를 마친 빈 응답은 경고 없이 건
   assert.equal(responses.length, 0);
   assert.equal(api.hooks.active, true);
   assert.equal(api.hooks.inFlight, 0);
+});
+
+test("Reddit에서 화면에 남은 미적용 항목만 한 번 안내하고 다음 스크롤에 반복하지 않는다", async () => {
+  const api = createContent([
+    { translations: ["invalid-placeholder", "invalid-placeholder", "invalid-placeholder", "성공"] },
+    { translations: ["다음"] },
+  ]);
+  const visible = new api.Element("Visible");
+  const above = new api.Element("Above");
+  const ad = new api.Element("Ad");
+  api.queue(visible, above, ad, new api.Element("Success"));
+  api.timers.shift().fn();
+  above.getBoundingClientRect = () => ({ top: -100, bottom: -80, left: 10, right: 110, width: 100, height: 20 });
+  ad.dataPart = "advertise";
+  await settle();
+  assert.equal(api.notices.at(-1).kind, "info");
+  assert.match(api.notices.at(-1).text, /현재 화면 1개 미적용/);
+  api.queue(new api.Element("Next"));
+  api.timers.shift().fn();
+  await settle();
+  assert.match(api.notices.at(-1).text, /번역 완료 \(2개 블록\)/);
+  assert.equal(api.notices.filter(({ text }) => text.includes("미적용")).length, 1);
+  assert.ok(api.notices.every(({ kind }) => kind !== "error"));
 });
 
 test("인증, 크레딧, 호출 제한, 서버 장애 등 제공자 오류는 세션을 중단한다", async () => {
