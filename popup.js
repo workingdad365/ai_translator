@@ -1003,6 +1003,32 @@ function flushAutoSave() {
 }
 
 /**
+ * 콘텐츠 스크립트에 메시지를 보냄. 응답할 스크립트가 없으면 다시 주입한 뒤 한 번 더 보냄.
+ *
+ * 확장 설치/업데이트 전에 열려 있던 탭은 스크립트가 없거나 연결이 끊긴 상태이고,
+ * 로딩이 끝나지 않은 탭은 아직 스크립트가 실행되지 않은 상태임. 페이지를 새로 고치면
+ * 입력 내용과 스크롤 위치를 잃으므로 새로 고침 대신 스크립트를 주입함.
+ * 연결이 끊긴 이전 스크립트의 중복 주입 방지 플래그는 주입 전에 해제함.
+ *
+ * @param {number} tabId - 대상 탭 ID.
+ * @param {object} message - 보낼 메시지.
+ * @returns {Promise<*>} 콘텐츠 스크립트의 응답.
+ * @throws {Error} 스크립트를 주입할 수 없는 페이지(chrome://, 웹스토어 등)일 때.
+ */
+async function sendToContentScript(tabId, message) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, message);
+  } catch {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => { window.__aiTranslatorLoaded = false; },
+    });
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["src/content.js"] });
+    return chrome.tabs.sendMessage(tabId, message);
+  }
+}
+
+/**
  * 번역을 시작함. 설정 검증 통과 시 콘텐츠 스크립트에 시작 신호를 보내고 팝업을 닫음.
  */
 async function startTranslation() {
@@ -1029,10 +1055,10 @@ async function startTranslation() {
   }
 
   try {
-    await chrome.tabs.sendMessage(tab.id, { type: "start-translation" });
+    await sendToContentScript(tab.id, { type: "start-translation" });
     window.close(); // 시작 후 팝업을 닫음
   } catch {
-    // 콘텐츠 스크립트 미주입(예: chrome:// 페이지, 확장 스토어)
+    // 콘텐츠 스크립트를 주입할 수 없는 페이지(예: chrome:// 페이지, 확장 스토어)
     notify(
       els.notice,
       "이 페이지에서는 번역을 실행할 수 없습니다. 일반 웹 페이지에서 시도하세요.",

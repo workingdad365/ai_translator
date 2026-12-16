@@ -173,6 +173,7 @@ OpenAI 호환(Chat Completions) API라면 `openai-compatible.js` 의 `createTran
 ## 제약 및 참고
 
 - `chrome://`, 확장 스토어 등 콘텐츠 스크립트가 주입되지 않는 페이지에서는 동작하지 않음.
+- 확장 설치/업데이트 전에 열어 둔 탭처럼 콘텐츠 스크립트가 없거나 연결이 끊긴 탭은 번역을 시작할 때 스크립트를 다시 주입함(`scripting` 권한 사용). 페이지를 새로 고치지 않으므로 입력 내용과 스크롤 위치가 유지됨.
 - 번역은 텍스트 노드 단위로 치환하므로 페이지 스크립트가 DOM 을 다시 렌더링하면 원문으로 되돌아갈 수 있음.
 - API 키는 `chrome.storage.local` 에 평문으로 저장됨(로컬 전용).
 - 모델 파라미터는 최소한(`model`, `messages`, `response_format`)만 전송하여 최신 모델 호환성을 확보함.

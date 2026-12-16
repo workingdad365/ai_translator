@@ -767,3 +767,51 @@ test("게이트웨이가 인증을 요구하면 API 키가 없을 때만 입력�
   assert.match(popup.element("model-notice").textContent, /HTTP 500/);
   assert.equal(focused, 1);
 });
+
+test("콘텐츠 스크립트가 응답하지 않으면 다시 주입한 뒤 번역을 시작한다", async () => {
+  const popup = await createPopup({
+    provider: "claude", credentials: { claude: { apiKey: "key", model: "model" } },
+  });
+  const sent = [];
+  const injected = [];
+  let alive = false;
+  let closed = 0;
+  popup.run("chrome.tabs").query = async () => [{ id: 7 }];
+  popup.run("chrome.tabs").sendMessage = async (tabId, message) => {
+    sent.push([tabId, message.type]);
+    if (!alive) throw new Error("Could not establish connection. Receiving end does not exist.");
+    return { ok: true };
+  };
+  popup.run("chrome").scripting = {
+    async executeScript({ target, files, func }) {
+      injected.push([target.tabId, files?.[0] ?? typeof func]);
+      if (files) alive = true;
+    },
+  };
+  popup.run("window").close = () => { closed++; };
+
+  await popup.run("startTranslation()");
+  assert.deepEqual(injected, [[7, "function"], [7, "src/content.js"]]);
+  assert.deepEqual(sent, [[7, "start-translation"], [7, "start-translation"]]);
+  assert.equal(closed, 1);
+
+  await popup.run("startTranslation()");
+  assert.equal(injected.length, 2, "응답하는 탭에는 다시 주입하지 않음");
+  assert.equal(closed, 2);
+});
+
+test("스크립트를 주입할 수 없는 페이지는 번역 불가 안내를 표시한다", async () => {
+  const popup = await createPopup({
+    provider: "claude", credentials: { claude: { apiKey: "key", model: "model" } },
+  });
+  let closed = 0;
+  popup.run("chrome.tabs").query = async () => [{ id: 3 }];
+  popup.run("chrome.tabs").sendMessage = async () => { throw new Error("no receiver"); };
+  popup.run("chrome").scripting = {
+    async executeScript() { throw new Error("Cannot access a chrome:// URL"); },
+  };
+  popup.run("window").close = () => { closed++; };
+  await popup.run("startTranslation()");
+  assert.match(popup.element("notice").textContent, /이 페이지에서는 번역을 실행할 수 없습니다/);
+  assert.equal(closed, 0);
+});
