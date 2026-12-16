@@ -53,6 +53,16 @@ const BATCH_PRESETS = {
   balanced: { batchSize: 15, maxChars: 1500, concurrency: 3 },
   cost: { batchSize: 30, maxChars: 5000, concurrency: 2 },
 };
+const BATCH_FIELDS = ["batchSize", "maxChars", "concurrency"];
+const PRESET_LABELS = { speed: "체감 속도 우선", balanced: "균형", cost: "비용 절감 우선" };
+// 속도 측정 결과로 최적화 기준별 값을 계산할 때 쓰는 배치 하나의 목표 응답 시간(초).
+const PRESET_TARGET_SEC = { speed: 4, balanced: 10, cost: 30 };
+// 측정한 병렬도가 동시 요청 수 대비 이 비율 이상이면 동시 요청을 충분히 처리한다고 판단함.
+const PARALLEL_READY_RATIO = 0.8;
+// 문자 수 캡을 배치 크기로 환산할 때 쓰는 세그먼트 평균 문자 수(기본 프리셋 비율 기준).
+const CHARS_PER_SEGMENT = 100;
+// 예상 응답 시간 대비 요청 타임아웃 여유 배수.
+const TIMEOUT_MARGIN = 2;
 const DEFAULT_BATCH_SIZE = BATCH_PRESETS.speed.batchSize;
 const DEFAULT_MAX_CHARS = BATCH_PRESETS.speed.maxChars;
 const DEFAULT_TIMEOUT_SEC = 60;
@@ -89,6 +99,8 @@ let openrouterModelReasoning = {};
 let lastReasoningSelection = "";
 let providerSelection = "";
 let providerRequest = null;
+// 속도 측정 결과. { [speedProfileKey()]: { overheadMs, msPerChar, parallelism, parallelProbes, measuredAt } }
+let speedProfiles = {};
 
 const els = {
   provider: document.getElementById("provider"),
@@ -110,6 +122,7 @@ const els = {
   reasoningEffort: document.getElementById("reasoning-effort"),
   glossary: document.getElementById("glossary"),
   batchPreset: document.getElementById("batch-preset"),
+  batchPresetNotice: document.getElementById("batch-preset-notice"),
   batchSize: document.getElementById("batch-size"),
   maxChars: document.getElementById("max-chars"),
   concurrency: document.getElementById("concurrency"),
@@ -133,11 +146,108 @@ const els = {
 let translating = false;
 let autoSaveTimer = null;
 
-// 별도 저장 없이 세 입력값으로 사용 목적을 복원함.
+/**
+ * 속도 측정 결과를 구분하는 키를 현재 폼 값으로 만듦. 응답 속도에 영향을 주는
+ * 프로바이더, 게이트웨이 주소, OpenRouter 실행 제공자, 모델, 추론 강도를 포함함.
+ *
+ * @returns {string} 측정 결과 저장 키.
+ */
+function speedProfileKey() {
+  const provider = els.provider.value;
+  return [
+    provider,
+    provider === "gateway" ? normalizeGatewayUrl(els.gatewayUrl.value) : "",
+    provider === "openrouter" ? els.openrouterProvider.value.trim() : "",
+    els.model.value.trim(),
+    els.reasoningEffort.value,
+  ].join("|");
+}
+
+/**
+ * 속도 측정 결과로 최적화 기준에 맞는 배치 설정을 계산함.
+ *
+ * 문자 수 캡은 배치 하나의 예상 응답 시간(고정 지연 + 문자당 처리 시간 x 문자 수)이
+ * 기준별 목표 시간 안에 들어오도록 정하고, 배치 크기는 이를 세그먼트 평균 길이로 환산함.
+ * 동시 실행 수는 기준별 기본값을 넘지 않는 범위에서 측정한 병렬도에 맞춤.
+ * 타임아웃은 대기열 대기를 포함한 예상 응답 시간의 여유 배수보다 짧을 때만 늘림.
+ *
+ * @param {{overheadMs: number, msPerChar: number, parallelism: number, parallelProbes: number}} profile - 측정 결과.
+ * @param {"speed"|"balanced"|"cost"} preset - 최적화 기준.
+ * @param {*} currentTimeoutSec - 현재 요청 타임아웃(초).
+ * @returns {{batchSize: number, maxChars: number, concurrency: number, timeoutSec: number, latencySec: number, timeoutShort: boolean}}
+ *   계산한 설정값. latencySec 는 배치 하나의 예상 응답 시간, timeoutShort 는 최대 타임아웃으로도 부족한지 여부.
+ */
+function recommendBatchSettings(profile, preset, currentTimeoutSec) {
+  const targetMs = PRESET_TARGET_SEC[preset] * 1000;
+  const maxChars = normalizeMaxChars(
+    Math.max(Math.floor((targetMs - profile.overheadMs) / profile.msPerChar / 100) * 100, 500),
+  );
+  const batchSize = normalizeBatchSize(Math.round(maxChars / CHARS_PER_SEGMENT));
+  const ready = profile.parallelism >= profile.parallelProbes * PARALLEL_READY_RATIO;
+  const concurrency = Math.min(
+    BATCH_PRESETS[preset].concurrency,
+    ready ? 10 : Math.max(1, Math.round(profile.parallelism)),
+  );
+  const latencySec = (profile.overheadMs + profile.msPerChar * maxChars) / 1000;
+  const queueFactor = ready ? 1 : Math.max(1, concurrency / profile.parallelism);
+  const neededSec = Math.ceil((latencySec * queueFactor * TIMEOUT_MARGIN) / 5) * 5;
+  return {
+    batchSize,
+    maxChars,
+    concurrency,
+    timeoutSec: Math.max(normalizeTimeoutSec(currentTimeoutSec), normalizeTimeoutSec(neededSec)),
+    latencySec,
+    timeoutShort: neededSec > 300,
+  };
+}
+
+/**
+ * 최적화 기준에 해당하는 설정값을 반환함. 현재 모델의 속도 측정 결과가 있으면
+ * 측정값으로 계산하고, 없으면 고정 프리셋을 사용함.
+ *
+ * @param {"speed"|"balanced"|"cost"} preset - 최적화 기준.
+ * @returns {{batchSize: number, maxChars: number, concurrency: number, timeoutSec?: number}} 설정값.
+ */
+function presetValues(preset) {
+  const profile = speedProfiles[speedProfileKey()];
+  return profile
+    ? recommendBatchSettings(profile, preset, els.timeoutSec.value)
+    : { ...BATCH_PRESETS[preset] };
+}
+
+/** 최적화 기준 아래 안내 문구를 측정 결과 유무에 맞춰 표시함. */
+function renderPresetNotice() {
+  const profile = speedProfiles[speedProfileKey()];
+  els.batchPresetNotice.textContent = profile
+    ? `현재 모델의 속도 측정 결과(${String(profile.measuredAt).slice(0, 10)})로 아래 세 값을 계산합니다. ` +
+      "예상 응답 시간이 길면 요청 타임아웃도 함께 늘립니다."
+    : "선택하면 아래 세 값이 함께 변경됩니다. 속도 측정을 하면 현재 모델에 맞춰 값을 다시 계산합니다.";
+}
+
+// 별도 저장 없이 세 입력값으로 최적화 기준을 복원함.
+// 느린 모델은 여러 기준의 계산값이 같아질 수 있으므로 현재 선택을 먼저 확인함.
 function syncBatchPreset() {
-  els.batchPreset.value = Object.keys(BATCH_PRESETS).find((key) =>
-    Object.entries(BATCH_PRESETS[key]).every(([field, value]) => Number(els[field].value) === value)
-  ) ?? "custom";
+  const keys = Object.keys(BATCH_PRESETS);
+  if (keys.includes(els.batchPreset.value)) keys.unshift(els.batchPreset.value);
+  els.batchPreset.value = keys.find((key) => {
+    const values = presetValues(key);
+    return BATCH_FIELDS.every((field) => Number(els[field].value) === values[field]);
+  }) ?? "custom";
+  renderPresetNotice();
+}
+
+/**
+ * 최적화 기준의 설정값을 입력 폼에 반영함. 측정 결과로 계산한 경우 타임아웃도 반영함.
+ *
+ * @param {string} preset - 최적화 기준.
+ * @returns {object|null} 반영한 설정값. 알 수 없는 기준이면 null.
+ */
+function applyBatchPreset(preset) {
+  if (!Object.hasOwn(BATCH_PRESETS, preset)) return null;
+  const values = presetValues(preset);
+  for (const field of BATCH_FIELDS) els[field].value = values[field];
+  if (values.timeoutSec) els.timeoutSec.value = values.timeoutSec;
+  return values;
 }
 
 /**
@@ -751,13 +861,16 @@ function captureShownCredentials() {
 
 /** 저장소의 설정값을 입력 폼에 반영함. */
 async function loadSettings() {
-  const cfg = await chrome.storage.local.get({ ...STORAGE_DEFAULTS, openrouterModelReasoning: {} });
+  const cfg = await chrome.storage.local.get({
+    ...STORAGE_DEFAULTS, openrouterModelReasoning: {}, speedProfiles: {},
+  });
   const provider = AVAILABLE_PROVIDERS.has(cfg.provider) ? cfg.provider : DEFAULT_PROVIDER;
 
   credentials =
     cfg.credentials && typeof cfg.credentials === "object" ? { ...cfg.credentials } : {};
   openrouterModelReasoning = cfg.openrouterModelReasoning && typeof cfg.openrouterModelReasoning === "object"
     ? cfg.openrouterModelReasoning : {};
+  speedProfiles = cfg.speedProfiles && typeof cfg.speedProfiles === "object" ? cfg.speedProfiles : {};
 
   // 레거시(단일 apiKey/model) 저장 형식을 openai 자격증명으로 이관함.
   if (!credentials.openai && (cfg.apiKey || cfg.model)) {
@@ -771,7 +884,6 @@ async function loadSettings() {
   els.batchSize.value = normalizeBatchSize(cfg.batchSize);
   els.maxChars.value = normalizeMaxChars(cfg.maxChars);
   els.concurrency.value = normalizeConcurrency(cfg.concurrency);
-  syncBatchPreset();
   els.timeoutSec.value = normalizeTimeoutSec(cfg.timeoutSec);
   els.debug.checked = Boolean(cfg.debug);
   els.showProgressToast.checked = cfg.showProgressToast !== false;
@@ -781,6 +893,8 @@ async function loadSettings() {
   lastReasoningSelection = selectedModelKey();
   updateModelReasoning(false, cfg.reasoningEffort);
   if (els.reasoningEffort.value !== cfg.reasoningEffort) scheduleAutoSave();
+  // 측정 결과는 모델별로 저장하므로 모델과 추론 강도를 채운 뒤 최적화 기준을 복원함.
+  syncBatchPreset();
 
   // 선택 프로바이더의 키/모델이 비어 있으면 설정 영역을 펼쳐 입력을 유도함.
   const cred = credentials[provider] || {};
@@ -943,47 +1057,63 @@ async function stopTranslation() {
 }
 
 /**
- * 속도 측정 결과를 사람이 읽을 수 있는 문구로 변환함.
+ * 속도 측정 결과와 적용한 설정을 사람이 읽을 수 있는 문구로 변환함.
  *
- * tps 는 프로바이더가 usage 로 알려준 실측 출력 토큰 수에서만 계산함.
- * usage 를 주지 않는 프로바이더에서는 추정치를 만들지 않고, 대신 초당 처리한
- * 문자 수를 표시함.
+ * tok/s 는 프로바이더가 usage 로 알려준 긴 요청의 실측 출력 토큰 수에서만 계산함.
+ * usage 를 주지 않는 프로바이더에서는 추정치를 만들지 않음.
  *
- * @param {{elapsedMs: number, segmentCount: number, inputChars: number, outputChars: number, model: string, usage: {inputTokens: number|null, outputTokens: number|null, totalTokens: number|null}|null}} result
+ * @param {{elapsedMs: number, requestCount: number, inputChars: number, outputChars: number, model: string, overheadMs: number, msPerChar: number, parallelism: number, parallelProbes: number, longProbe: {chars: number, ms: number, outputTokens: number|null}, usage: {inputTokens: number|null, outputTokens: number|null, totalTokens: number|null}|null}} result
  *   백그라운드가 반환한 측정 결과.
+ * @param {{preset: string, batchSize: number, maxChars: number, concurrency: number, timeoutSec: number, latencySec: number, timeoutShort: boolean}|null} applied
+ *   측정 결과로 적용한 설정. 직접 설정 상태라 적용하지 않았으면 null.
  * @returns {string} 표시할 결과 문구(줄바꿈 포함).
  */
-function formatSpeedResult(result) {
+function formatSpeedResult(result, applied) {
   const seconds = Math.max(result.elapsedMs, 1) / 1000;
   const lines = [];
   const usage = result.usage;
+  const long = result.longProbe;
 
-  if (usage?.outputTokens > 0) {
-    lines.push(`출력 ${(usage.outputTokens / seconds).toFixed(1)} tok/s (생성 토큰 기준)`);
-  }
-  if (usage?.totalTokens > 0) {
-    lines.push(`전체 ${(usage.totalTokens / seconds).toFixed(1)} tok/s (입력+출력 토큰 기준)`);
-  }
-  if (!usage || (!usage.outputTokens && !usage.totalTokens)) {
-    lines.push("이 프로바이더는 토큰 사용량을 반환하지 않아 tok/s 를 계산할 수 없습니다.");
-    lines.push(`출력 ${(result.outputChars / seconds).toFixed(0)} 자/s`);
-  }
-
-  lines.push(`배치 ${result.batchCount}개 / 최대 동시 요청 ${result.workerCount}개`);
-  lines.push(`첫 응답 ${(result.firstBatchMs / 1000).toFixed(2)}초 / 전체 ${seconds.toFixed(2)}초 / ${result.model}`);
   lines.push(
-    `예문 ${result.segmentCount}줄 / ${result.inputChars.toLocaleString()}자 → 번역 ${result.outputChars.toLocaleString()}자`,
+    `요청 고정 지연 ${(result.overheadMs / 1000).toFixed(2)}초 / 처리 속도 ${Math.round(1000 / result.msPerChar).toLocaleString()} 자/s`,
   );
+  if (long?.outputTokens > 0) {
+    lines.push(`출력 ${(long.outputTokens / (Math.max(long.ms, 1) / 1000)).toFixed(1)} tok/s (긴 요청 기준)`);
+  } else {
+    lines.push("이 프로바이더는 토큰 사용량을 반환하지 않아 tok/s 를 계산할 수 없습니다.");
+  }
+  lines.push(result.parallelism >= result.parallelProbes * PARALLEL_READY_RATIO
+    ? `동시 요청 ${result.parallelProbes}개를 함께 처리함 (병렬도 ${result.parallelism.toFixed(1)})`
+    : `동시 요청을 거의 순서대로 처리함 (병렬도 ${result.parallelism.toFixed(1)} / ${result.parallelProbes})`);
+  lines.push(`요청 ${result.requestCount}회 / 전체 ${seconds.toFixed(2)}초 / ${result.model}`);
+  lines.push(`예문 ${result.inputChars.toLocaleString()}자 → 번역 ${result.outputChars.toLocaleString()}자`);
   if (usage) {
     lines.push(
       `토큰 입력 ${usage.inputTokens ?? "?"} / 출력 ${usage.outputTokens ?? "?"} / 합계 ${usage.totalTokens ?? "?"}`,
     );
   }
+
+  if (!applied) {
+    lines.push("직접 설정 상태라 값을 바꾸지 않았습니다. 최적화 기준을 선택하면 측정 결과로 계산한 값이 적용됩니다.");
+    return lines.join("\n");
+  }
+  lines.push(
+    `'${PRESET_LABELS[applied.preset]}' 기준 적용: 배치 ${applied.batchSize}개 / ${applied.maxChars}자 / ` +
+      `동시 ${applied.concurrency}개 / 타임아웃 ${applied.timeoutSec}초`,
+  );
+  lines.push(`배치 하나의 예상 응답 시간은 약 ${applied.latencySec.toFixed(1)}초입니다.`);
+  if (applied.latencySec > PRESET_TARGET_SEC[applied.preset]) {
+    lines.push(`목표(${PRESET_TARGET_SEC[applied.preset]}초)보다 느린 모델이라 배치를 최소 크기로 맞췄습니다.`);
+  }
+  if (applied.timeoutShort) {
+    lines.push("예상 응답 시간이 길어 최대 타임아웃(300초)으로도 부족할 수 있습니다.");
+  }
   return lines.join("\n");
 }
 
 /**
- * 동봉된 예문을 한 번 번역시켜 처리 속도를 측정하고 결과를 표시함.
+ * 동봉된 예문으로 처리 속도를 측정하고 결과를 표시함. 측정 결과는 현재 모델 기준으로
+ * 저장하고, 선택된 최적화 기준이 있으면 그 기준으로 계산한 설정을 바로 적용함.
  * 측정 중 팝업을 닫으면 응답을 받지 못하므로 안내 문구로 알림.
  */
 async function runSpeedTest() {
@@ -1000,13 +1130,28 @@ async function runSpeedTest() {
 
   try {
     if (cfg.provider === "gateway") await requestGatewayPermission(cfg.baseUrl);
+    // 측정 중 폼이 바뀌어도 측정한 설정 기준으로 저장하도록 요청 전에 키와 기준을 고정함.
+    const key = speedProfileKey();
+    const preset = els.batchPreset.value;
     const result = await chrome.runtime.sendMessage({ type: "speed-test" });
     if (!result) throw new Error("백그라운드에서 응답이 없습니다.");
     if (result.error) {
       notify(els.speedNotice, result.error, "error");
       return;
     }
-    notify(els.speedNotice, formatSpeedResult(result), "success");
+    const { overheadMs, msPerChar, parallelism, parallelProbes } = result;
+    speedProfiles = {
+      ...speedProfiles,
+      [key]: { overheadMs, msPerChar, parallelism, parallelProbes, measuredAt: new Date().toISOString() },
+    };
+    await chrome.storage.local.set({ speedProfiles });
+    let applied = null;
+    if (key === speedProfileKey()) {
+      applied = applyBatchPreset(preset);
+      if (applied) await saveSettings();
+      else syncBatchPreset();
+    }
+    notify(els.speedNotice, formatSpeedResult(result, applied && { preset, ...applied }), "success");
   } catch (error) {
     notify(els.speedNotice, error.message || "속도 측정에 실패했습니다.", "error");
   } finally {
@@ -1032,6 +1177,7 @@ els.provider.addEventListener("change", () => {
   fillCredentialFields(shownProvider);
   clearModelOptions();
   updateModelReasoning(true);
+  syncBatchPreset();
   scheduleAutoSave();
   return updateProviderOptions();
 });
@@ -1085,14 +1231,20 @@ els.apiKey.addEventListener("change", () => updateProviderOptions(true, true));
 els.gatewayUrl.addEventListener("change", clearModelOptions);
 
 els.batchPreset.addEventListener("change", () => {
-  const preset = BATCH_PRESETS[els.batchPreset.value];
-  if (!preset) return;
-  for (const [field, value] of Object.entries(preset)) els[field].value = value;
+  if (!applyBatchPreset(els.batchPreset.value)) return;
   scheduleAutoSave();
 });
 
 for (const field of [els.batchSize, els.maxChars, els.concurrency]) {
   field.addEventListener("input", syncBatchPreset);
+}
+
+// 측정 결과를 구분하는 값이 바뀌면 해당 모델의 측정 결과 기준으로 최적화 기준을 다시 표시함.
+for (const [field, type] of [
+  [els.model, "input"], [els.model, "change"], [els.reasoningEffort, "change"],
+  [els.gatewayUrl, "change"], [els.openrouterProvider, "change"],
+]) {
+  field.addEventListener(type, syncBatchPreset);
 }
 
 for (const el of [

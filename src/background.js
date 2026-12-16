@@ -195,10 +195,53 @@ async function loadSpeedTestSegments() {
     .filter((line) => line.length > 0);
 }
 
-// 페이지와 동일한 배치 제한 및 타임아웃으로 예문을 측정함.
+// 속도 측정 요청 구성. 짧은 요청과 긴 요청으로 지연 모델(고정 지연 + 문자당 처리 시간)을
+// 구하고, 동시 요청으로 서버의 실제 병렬 처리 능력을 확인함.
+const SPEED_LONG_PROBE_CHARS = 900;
+const SPEED_PARALLEL_PROBE_CHARS = 300;
+const SPEED_PARALLEL_PROBES = 3;
+// 느린 로컬 LLM 도 측정할 수 있도록 측정 요청에는 허용 최대 타임아웃을 적용함.
+const SPEED_TEST_TIMEOUT_MS = 300000;
+// 응답이 매우 빨라 차이가 0에 가깝게 측정돼도 계산이 발산하지 않도록 두는 하한(ms/문자).
+const MIN_MS_PER_CHAR = 0.05;
+
+/**
+ * 예문 세그먼트를 측정 단계별 요청으로 나눔.
+ *
+ * 첫 줄은 짧은 요청, 이어지는 줄은 긴 요청, 남은 줄은 동시 요청에 사용함.
+ * 예문이 부족하면 동시 요청은 앞쪽 줄을 다시 사용함.
+ *
+ * @param {string[]} segments - 예문 세그먼트 배열(2개 이상).
+ * @returns {{short: string[], long: string[], parallel: string[][]}} 단계별 요청 배치.
+ */
+function buildSpeedProbes(segments) {
+  function take(start, minChars) {
+    const chunk = [];
+    let chars = 0;
+    let index = start;
+    while (index < segments.length && chars < minChars) {
+      chunk.push(segments[index]);
+      chars += segments[index++].length;
+    }
+    return { chunk, next: index };
+  }
+  const long = take(1, SPEED_LONG_PROBE_CHARS);
+  const parallel = [];
+  let next = long.next;
+  while (parallel.length < SPEED_PARALLEL_PROBES) {
+    if (next >= segments.length) next = 1;
+    const part = take(next, SPEED_PARALLEL_PROBE_CHARS);
+    parallel.push(part.chunk);
+    next = part.next;
+  }
+  return { short: [segments[0]], long: long.chunk, parallel };
+}
+
+// 동봉 예문으로 요청 고정 지연, 문자당 처리 시간, 병렬 처리 능력을 측정함.
+// 팝업은 이 결과로 최적화 기준별 배치 설정을 계산함.
 async function handleSpeedTest() {
   const settings = await getSettings();
-  const { provider, apiKey, model, baseUrl, batchSize, maxChars, concurrency } = settings;
+  const { provider, apiKey, model, baseUrl } = settings;
 
   if (provider === "gateway" && !baseUrl) return { error: "게이트웨이 주소가 설정되지 않았습니다." };
   if (provider !== "gateway" && !apiKey) return { error: "API 키가 설정되지 않았습니다." };
@@ -213,55 +256,65 @@ async function handleSpeedTest() {
   } catch (err) {
     return { error: err.message };
   }
-  if (segments.length === 0) return { error: "속도 측정용 예문이 비어 있습니다." };
+  if (segments.length < 2) return { error: "속도 측정용 예문이 부족합니다." };
 
-  const batches = [];
-  let chars = 0;
-  for (const segment of segments) {
-    if (!batches.length || batches.at(-1).length >= batchSize || chars + segment.length > maxChars) {
-      batches.push([]);
-      chars = 0;
+  const probes = buildSpeedProbes(segments);
+  let outputChars = 0;
+  const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+
+  async function timeRequest(batch) {
+    const startedAt = performance.now();
+    const result = await translate({ ...settings, timeoutMs: SPEED_TEST_TIMEOUT_MS, segments: batch });
+    const ms = performance.now() - startedAt;
+    if (result.length !== batch.length || result.missingIndices?.length) {
+      throw new Error("일부 예문의 번역이 누락되어 속도를 계산할 수 없습니다.");
     }
-    batches.at(-1).push(segment);
-    chars += segment.length;
+    outputChars += result.reduce((sum, text) => sum + (text?.length || 0), 0);
+    for (const key of Object.keys(usage)) {
+      const count = result.usage?.[key];
+      usage[key] = usage[key] !== null && Number.isFinite(count) ? usage[key] + count : null;
+    }
+    const outputTokens = result.usage?.outputTokens;
+    return {
+      chars: batch.reduce((sum, text) => sum + text.length, 0),
+      ms,
+      outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
+    };
   }
 
   const startedAt = performance.now();
-  let firstBatchMs = null;
-  let cursor = 0;
-  let failure;
-  let outputChars = 0;
-  const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-  async function worker() {
-    while (!failure && cursor < batches.length) {
-      const batch = batches[cursor++];
-      try {
-        const result = await translate({ ...settings, segments: batch });
-        if (result.length !== batch.length || result.missingIndices?.length) {
-          throw new Error("일부 예문의 번역이 누락되어 속도를 계산할 수 없습니다.");
-        }
-        firstBatchMs ??= performance.now() - startedAt;
-        outputChars += result.reduce((sum, text) => sum + (text?.length || 0), 0);
-        for (const key of Object.keys(usage)) {
-          const count = result.usage?.[key];
-          usage[key] = usage[key] !== null && Number.isFinite(count) ? usage[key] + count : null;
-        }
-      } catch (err) {
-        failure ??= err;
-      }
-    }
+  try {
+    const short = await timeRequest(probes.short);
+    const long = await timeRequest(probes.long);
+    // 두 요청의 차이로 문자당 처리 시간을 구함. 응답 편차로 차이가 작거나 음수가 되면
+    // 긴 요청 평균 속도의 일부를 하한으로 사용함.
+    const deltaChars = long.chars - short.chars;
+    const fitted = deltaChars > 0 ? (long.ms - short.ms) / deltaChars : 0;
+    const msPerChar = Math.max(fitted, (long.ms / long.chars) * 0.2, MIN_MS_PER_CHAR);
+    const overheadMs = Math.max(short.ms - msPerChar * short.chars, 0);
+
+    // 순서대로 처리했을 때의 예상 시간 대비 실제 경과 시간으로 병렬도를 구함.
+    const parallelStartedAt = performance.now();
+    const parallel = await Promise.all(probes.parallel.map(timeRequest));
+    const wallMs = Math.max(performance.now() - parallelStartedAt, 1);
+    const serialMs = parallel.reduce((sum, probe) => sum + overheadMs + msPerChar * probe.chars, 0);
+    const parallelism = Math.min(Math.max(serialMs / wallMs, 1), parallel.length);
+
+    const measured = [short, long, ...parallel];
+    return {
+      provider, model,
+      elapsedMs: performance.now() - startedAt,
+      requestCount: measured.length,
+      inputChars: measured.reduce((sum, probe) => sum + probe.chars, 0),
+      outputChars,
+      overheadMs, msPerChar, parallelism,
+      parallelProbes: parallel.length,
+      longProbe: long,
+      usage: Object.values(usage).every((count) => count === null) ? null : usage,
+    };
+  } catch (err) {
+    return { error: err.message };
   }
-  const workerCount = Math.min(concurrency, batches.length);
-  await Promise.all(Array.from({ length: workerCount }, worker));
-  if (failure) return { error: failure.message };
-  return {
-    provider, model, firstBatchMs, batchCount: batches.length, workerCount,
-    elapsedMs: performance.now() - startedAt,
-    segmentCount: segments.length,
-    inputChars: segments.reduce((sum, text) => sum + text.length, 0),
-    outputChars,
-    usage: Object.values(usage).every((count) => count === null) ? null : usage,
-  };
 }
 
 // 콘텐츠 스크립트로부터의 메시지 처리.

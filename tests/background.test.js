@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
+
+const speedSample = await readFile(new URL("../speed_test.txt", import.meta.url), "utf8");
 
 test("백그라운드는 Claude 저장 설정으로 배치 번역과 속도 측정을 실행한다", async (t) => {
   const originalChrome = globalThis.chrome;
@@ -8,12 +11,12 @@ test("백그라운드는 Claude 저장 설정으로 배치 번역과 속도 측�
     else globalThis.chrome = originalChrome;
   });
   let listener;
-  const limits = {};
-  let sample = "Home\nModels";
+  let sample = speedSample;
+  // 서버 동작 모의: 요청당 고정 50ms + 문자당 0.1ms, serial 이면 한 번에 하나씩 처리함.
+  const server = { serial: false, queue: Promise.resolve(), requests: [] };
   globalThis.chrome = {
     storage: { local: { async get() {
       return {
-        ...limits,
         provider: "claude",
         credentials: { claude: { apiKey: "claude-key", model: "claude-haiku-4-5" } },
       };
@@ -27,10 +30,22 @@ test("백그라운드는 Claude 저장 설정으로 배치 번역과 속도 측�
     if (url.startsWith("chrome-extension://")) return new Response(sample);
     assert.equal(url, "https://api.anthropic.com/v1/messages");
     assert.equal(options.headers["x-api-key"], "claude-key");
-    assert.equal(JSON.parse(options.body).model, "claude-haiku-4-5");
-    const text = limits.batchSize ? '{"translations":{"0":"홈"}}' : '{"translations":{"0":"홈","1":"모델"}}';
+    const body = JSON.parse(options.body);
+    assert.equal(body.model, "claude-haiku-4-5");
+    const segments = JSON.parse(body.messages[0].content).segments;
+    const chars = Object.values(segments).reduce((sum, text) => sum + text.length, 0);
+    server.requests.push(chars);
+    const work = () => new Promise((resolve) => setTimeout(resolve, 50 + chars * 0.1));
+    if (server.serial) {
+      const turn = server.queue.then(work);
+      server.queue = turn;
+      await turn;
+    } else {
+      await work();
+    }
+    const translations = Object.fromEntries(Object.keys(segments).map((key) => [key, `번역${key}`]));
     return new Response(JSON.stringify({
-      content: [{ type: "text", text }],
+      content: [{ type: "text", text: JSON.stringify({ translations }) }],
       usage: { input_tokens: 20, output_tokens: 10 },
     }));
   });
@@ -39,23 +54,29 @@ test("백그라운드는 Claude 저장 설정으로 배치 번역과 속도 측�
     assert.equal(listener(message, {}, resolve), true);
   });
   const batch = await send({ type: "translate-batch", segments: ["Home", "Models"] });
-  assert.deepEqual(batch, { translations: ["홈", "모델"], missingIndices: [] });
-  const speed = await send({ type: "speed-test" });
-  assert.equal(speed.provider, "claude");
-  assert.equal(speed.segmentCount, 2);
-  assert.equal(speed.batchCount, 1);
-  assert.equal(speed.workerCount, 1);
-  sample = Array(12).fill("a".repeat(450)).join("\n");
-  const defaults = await send({ type: "speed-test" });
-  assert.equal(defaults.batchCount, 6);
-  assert.equal(defaults.workerCount, 5);
-  Object.assign(limits, { batchSize: 2, maxChars: 500, concurrency: 2 });
-  sample = ["a".repeat(300), "b".repeat(300), "c".repeat(300)].join("\n");
-  const split = await send({ type: "speed-test" });
-  assert.equal(split.batchCount, 3);
-  assert.equal(split.workerCount, 2);
-  assert.ok(split.firstBatchMs <= split.elapsedMs);
-  assert.equal(split.outputChars, 3);
-  assert.deepEqual(split.usage, { inputTokens: 60, outputTokens: 30, totalTokens: 90 });
-  assert.deepEqual(speed.usage, { inputTokens: 20, outputTokens: 10, totalTokens: 30 });
+  assert.deepEqual(batch, { translations: ["번역0", "번역1"], missingIndices: [] });
+
+  server.requests.length = 0;
+  const parallel = await send({ type: "speed-test" });
+  assert.equal(parallel.provider, "claude");
+  assert.equal(parallel.requestCount, 5);
+  assert.equal(parallel.parallelProbes, 3);
+  assert.equal(server.requests.length, 5);
+  assert.ok(server.requests[0] < 100, "첫 요청은 짧은 요청");
+  assert.ok(server.requests[1] >= 900, "두 번째 요청은 긴 요청");
+  assert.ok(server.requests.slice(2).every((chars) => chars >= 300));
+  assert.equal(parallel.inputChars, server.requests.reduce((sum, chars) => sum + chars, 0));
+  assert.ok(parallel.msPerChar > 0.05 && parallel.msPerChar < 0.2, `msPerChar=${parallel.msPerChar}`);
+  assert.ok(parallel.overheadMs > 20 && parallel.overheadMs < 90, `overheadMs=${parallel.overheadMs}`);
+  assert.ok(parallel.parallelism > 2.2, `parallelism=${parallel.parallelism}`);
+  assert.equal(parallel.longProbe.chars, server.requests[1]);
+  assert.equal(parallel.longProbe.outputTokens, 10);
+  assert.deepEqual(parallel.usage, { inputTokens: 100, outputTokens: 50, totalTokens: 150 });
+
+  server.serial = true;
+  const serial = await send({ type: "speed-test" });
+  assert.ok(serial.parallelism < 1.6, `parallelism=${serial.parallelism}`);
+
+  sample = "Home";
+  assert.match((await send({ type: "speed-test" })).error, /예문이 부족/);
 });

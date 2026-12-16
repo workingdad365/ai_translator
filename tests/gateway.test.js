@@ -96,7 +96,7 @@ test("백그라운드는 API 키 없이 게이트웨이를 사용하고 주소�
   };
   const urls = [];
   t.mock.method(globalThis, "fetch", async (url) => {
-    if (url.startsWith("chrome-extension://")) return new Response("Home");
+    if (url.startsWith("chrome-extension://")) return new Response("Home\nHome");
     urls.push(url);
     return success();
   });
@@ -104,9 +104,9 @@ test("백그라운드는 API 키 없이 게이트웨이를 사용하고 주소�
   const send = (message) => new Promise((resolve) => listener(message, {}, resolve));
   assert.deepEqual((await send({ type: "translate-batch", segments: ["Home"] })).translations, ["홈"]);
   assert.equal((await send({ type: "speed-test" })).provider, "gateway");
-  assert.deepEqual(urls, Array(2).fill("http://localhost:4000/v1/chat/completions"));
+  assert.deepEqual(urls, Array(6).fill("http://localhost:4000/v1/chat/completions"));
   gateway.baseUrl = "";
   assert.match((await send({ type: "translate-batch", segments: ["Home"] })).error, /게이트웨이 주소/);
   assert.match((await send({ type: "speed-test" })).error, /게이트웨이 주소/);
-  assert.equal(urls.length, 2);
+  assert.equal(urls.length, 6);
 });

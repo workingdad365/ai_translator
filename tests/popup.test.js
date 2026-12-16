@@ -105,7 +105,85 @@ test("체감 속도를 기본으로 사용하고 세 가지 목적별 배치 설
   }
 });
 
-test("기존 설정을 보존하고 직접 조정한 값과 일치하는 사용 목적을 표시한다", async () => {
+test("속도 측정 결과로 최적화 기준별 배치 설정과 타임아웃을 계산한다", async () => {
+  const popup = await createPopup();
+  const recommend = (profile, preset, timeout = 60) => {
+    const { batchSize, maxChars, concurrency, timeoutSec, timeoutShort } =
+      popup.run("recommendBatchSettings")(profile, preset, timeout);
+    return [batchSize, maxChars, concurrency, timeoutSec, timeoutShort];
+  };
+  const cloud = { overheadMs: 1000, msPerChar: 4, parallelism: 3, parallelProbes: 3 };
+  assert.deepEqual(recommend(cloud, "speed"), [7, 700, 5, 60, false]);
+  assert.deepEqual(recommend(cloud, "balanced"), [22, 2200, 3, 60, false]);
+  assert.deepEqual(recommend(cloud, "cost"), [72, 7200, 2, 60, false]);
+  assert.deepEqual(recommend(cloud, "cost", 120), [72, 7200, 2, 120, false]);
+
+  const local = { overheadMs: 2000, msPerChar: 100, parallelism: 1.05, parallelProbes: 3 };
+  for (const preset of ["speed", "balanced", "cost"]) {
+    assert.deepEqual(recommend(local, preset), [5, 500, 1, 105, false]);
+  }
+  assert.deepEqual(recommend({ ...local, parallelism: 1.9 }, "balanced"), [5, 500, 2, 110, false]);
+  assert.deepEqual(recommend({ ...local, msPerChar: 400 }, "speed"), [5, 500, 1, 300, true]);
+});
+
+test("속도 측정 후 현재 모델의 결과를 저장하고 선택한 최적화 기준으로 값을 적용한다", async () => {
+  const popup = await createPopup({
+    provider: "claude", credentials: { claude: { apiKey: "key", model: "slow-model" } },
+    batchSize: 15, maxChars: 1500, concurrency: 3,
+  });
+  const fields = ["batch-size", "max-chars", "concurrency", "timeout-sec"];
+  const values = (ui) => fields.map((key) => Number(ui.element(key).value));
+  assert.equal(popup.element("batch-preset").value, "balanced");
+  popup.run("chrome.runtime").sendMessage = async ({ type }) => {
+    assert.equal(type, "speed-test");
+    return {
+      provider: "claude", model: "slow-model", elapsedMs: 90000, requestCount: 5,
+      inputChars: 2500, outputChars: 1200, overheadMs: 2000, msPerChar: 100,
+      parallelism: 1.05, parallelProbes: 3, longProbe: { chars: 1100, ms: 112000, outputTokens: 800 },
+      usage: { inputTokens: 3000, outputTokens: 1500, totalTokens: 4500 },
+    };
+  };
+  await popup.run("runSpeedTest()");
+  assert.deepEqual(values(popup), [5, 500, 1, 105]);
+  assert.equal(popup.element("batch-preset").value, "balanced");
+  assert.match(popup.element("speed-notice").textContent, /'균형' 기준 적용: 배치 5개 \/ 500자 \/ 동시 1개 \/ 타임아웃 105초/);
+  assert.match(popup.element("speed-notice").textContent, /거의 순서대로/);
+  assert.match(popup.element("batch-preset-notice").textContent, /속도 측정 결과/);
+  assert.deepEqual(Object.keys(popup.storage.speedProfiles), ["claude|||slow-model|none"]);
+  assert.deepEqual([popup.storage.batchSize, popup.storage.timeoutSec], [5, 105]);
+
+  const reopened = await createPopup(popup.storage);
+  // 느린 모델은 세 기준의 계산값이 같으므로 직접 설정이 아닌 기준으로만 복원되면 됨.
+  assert.notEqual(reopened.element("batch-preset").value, "custom");
+  await reopened.emit("model", "change", "other-model");
+  assert.equal(reopened.element("batch-preset").value, "custom");
+  assert.match(reopened.element("batch-preset-notice").textContent, /다시 계산합니다/);
+  await reopened.emit("batch-preset", "change", "speed");
+  assert.deepEqual(values(reopened), [10, 1000, 5, 105]);
+  await reopened.emit("model", "change", "slow-model");
+  await reopened.emit("batch-preset", "change", "cost");
+  assert.deepEqual(values(reopened), [5, 500, 1, 105]);
+});
+
+test("직접 설정 상태에서 속도 측정을 하면 결과만 저장하고 값은 바꾸지 않는다", async () => {
+  const popup = await createPopup({
+    provider: "claude", credentials: { claude: { apiKey: "key", model: "fast-model" } },
+    batchSize: 22, maxChars: 3000, concurrency: 4,
+  });
+  popup.run("chrome.runtime").sendMessage = async () => ({
+    provider: "claude", model: "fast-model", elapsedMs: 5000, requestCount: 5,
+    inputChars: 2500, outputChars: 1200, overheadMs: 1000, msPerChar: 4,
+    parallelism: 3, parallelProbes: 3, longProbe: { chars: 1100, ms: 5400, outputTokens: null }, usage: null,
+  });
+  await popup.run("runSpeedTest()");
+  assert.equal(popup.element("batch-preset").value, "custom");
+  assert.deepEqual(["batch-size", "max-chars", "concurrency"].map((key) => Number(popup.element(key).value)), [22, 3000, 4]);
+  assert.match(popup.element("speed-notice").textContent, /직접 설정 상태라 값을 바꾸지 않았습니다/);
+  assert.match(popup.element("speed-notice").textContent, /tok\/s 를 계산할 수 없습니다/);
+  assert.ok(popup.storage.speedProfiles["claude|||fast-model|none"]);
+});
+
+test("기존 설정을 보존하고 직접 조정한 값과 일치하는 최적화 기준을 표시한다", async () => {
   const popup = await createPopup({ batchSize: 30, maxChars: 5000, concurrency: 3 });
   assert.equal(popup.element("batch-preset").value, "custom");
   await popup.emit("concurrency", "input", "2");
