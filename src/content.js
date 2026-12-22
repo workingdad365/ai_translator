@@ -71,6 +71,9 @@
   const DEFAULT_MAX_CHARS = 1000;
   let maxSegmentsPerBatch = DEFAULT_BATCH_SIZE;
   let maxCharsPerBatch = DEFAULT_MAX_CHARS;
+  // 단일 블록의 최대 문자 수(문자 수 캡 설정의 최댓값과 동일). 블록은 분할할 수 없어
+  // 초과 시 원문을 유지함. 인라인 래퍼 안쪽의 하위 블록은 별도로 수집되어 번역됨.
+  const MAX_BLOCK_CHARS = 20000;
 
   // 세션에서 동시에 진행할 배치(=API 왕복) 수 상한.
   // 배치 간에는 데이터 의존성이 없으므로(블록별 독립 치환), 상한만큼 요청을 동시에
@@ -983,6 +986,11 @@
       }
       const block = prepareBlock(el);
       if (!block) continue;
+      if (block.html.length > MAX_BLOCK_CHARS) {
+        log("content/flush", `block too large (${block.html.length} chars); keeping original`, el);
+        skipGroup(block);
+        continue;
+      }
       // 보호 노드는 요소별 고유 식별자를 사용하므로 공유하지 않음.
       if (!block.protectedNodes.length) {
         const cached = translationCache.get(block.sourceKey);

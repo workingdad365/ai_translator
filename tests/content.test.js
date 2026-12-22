@@ -406,3 +406,22 @@ test("설정 변경 전에 보낸 응답이 새 설정의 캐시를 덮어쓰지
   assert.equal(api.requests.length, 2);
   assert.equal(blocks[2].innerHTML, "새 번역");
 });
+
+test("과대 블록은 전송하지 않고 원문을 유지하며 나머지 블록을 번역한다", async () => {
+  const api = createContent([{ translations: ["경계", "다음"] }]);
+  api.change({ maxChars: { newValue: 20000 } }, "local");
+  const huge = new api.Element("x".repeat(20001));
+  const limit = new api.Element("y".repeat(19996));
+  const next = new api.Element("Next");
+  api.queue(huge, limit, next);
+  api.timers.shift().fn();
+  await settle();
+  assert.deepEqual(api.requests, [["y".repeat(19996), "Next"]]);
+  assert.equal(huge.innerHTML.length, 20001);
+  assert.equal(next.innerHTML, "다음");
+  assert.equal(api.hooks.active, true);
+  api.queue(huge);
+  api.timers.shift().fn();
+  assert.equal(api.requests.length, 1);
+  assert.ok(api.notices.every(({ kind }) => kind !== "error"));
+});

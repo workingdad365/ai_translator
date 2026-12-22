@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildSystemPrompt, createTranslator } from "../src/providers/openai-compatible.js";
+import { buildSystemPrompt, computeMaxTokens, createTranslator } from "../src/providers/openai-compatible.js";
 import { translateSegments as openrouterTranslate } from "../src/providers/openrouter.js";
 
 /**
@@ -473,4 +473,10 @@ test("임의 설명문이나 다른 언어 코드 블록에서는 JSON을 추출
   for (const text of [`Here is JSON:\n${json}`, `\`\`\`javascript\n${json}\n\`\`\``]) {
     await assert.rejects(translateWithContent(text), /failed to parse model response as JSON/);
   }
+});
+
+test("출력 토큰 상한은 입력이 커도 모델 한도를 넘지 않는다", () => {
+  assert.equal(computeMaxTokens(0), 3000);
+  assert.equal(computeMaxTokens(1000), 4300);
+  assert.equal(computeMaxTokens(119308), 64000);
 });
