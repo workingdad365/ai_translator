@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const DEV_FILES = [
-  ".gitignore", "README.md", "package.json", "screenshot*.png", "scripts", "store", "tests",
+  ".gitignore", "README*.md", "package.json", "screenshot*.png", "scripts", "store", "tests",
 ];
 
 const git = (...args) => execFileSync("git", args, { cwd: ROOT, encoding: "utf8" }).trim();
