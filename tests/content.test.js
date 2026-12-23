@@ -425,3 +425,143 @@ test("과대 블록은 전송하지 않고 원문을 유지하며 나머지 블�
   assert.equal(api.requests.length, 1);
   assert.ok(api.notices.every(({ kind }) => kind !== "error"));
 });
+
+async function createFloatingPage({ stored = {}, responses = [], contentType = "text/html" } = {}) {
+  const children = [];
+  class Element {
+    constructor() {
+      this.listeners = {};
+      this.dataset = {};
+      this.attributes = {};
+      const style = { setProperty(name, value) { style[name] = value; } };
+      this.style = style;
+    }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    attachShadow() { return { append: (el) => { this.button = el; } }; }
+    appendChild(el) { children.push(el); }
+    remove() { children.splice(children.indexOf(this), 1); }
+    setPointerCapture() {}
+    // 1000x800 화면의 우하단 기본 위치.
+    getBoundingClientRect() { return { left: 940, top: 740, right: 984, bottom: 784 }; }
+  }
+  class Observer { observe() {} disconnect() {} }
+  const saved = [];
+  let change;
+  let onMessage;
+  const chrome = {
+    storage: {
+      local: {
+        async get() { return stored; },
+        async set(values) { saved.push(structuredClone(values)); },
+      },
+      onChanged: { addListener(fn) { change = fn; } },
+    },
+    runtime: {
+      id: "test",
+      onMessage: { addListener(fn) { onMessage = fn; } },
+      async sendMessage() { return responses.shift(); },
+    },
+  };
+  const window = { innerWidth: 1000, innerHeight: 800 };
+  vm.runInContext(source.replace(/\}\)\(\);\s*$/, "window.translateBatch = translateBatch; })();"), vm.createContext({
+    window, chrome, performance, Element, ShadowRoot: class {},
+    IntersectionObserver: Observer, MutationObserver: Observer,
+    CSSStyleSheet: class { replaceSync() {} },
+    location: { hostname: "example.com" },
+    setTimeout() { return 1; }, clearTimeout() {},
+    document: {
+      contentType, documentElement: new Element(), body: null,
+      scrollingElement: { clientWidth: 1000, clientHeight: 800 },
+      createElement: () => new Element(),
+      getElementById: (id) => children.find((el) => el.id === id),
+    },
+  }));
+  await new Promise((resolve) => setImmediate(resolve));
+  const host = () => children.find((el) => el.id === "__ai-translator-button");
+  const fire = (type, x = 0, y = 0, isTrusted = true) =>
+    host().button.listeners[type]({ button: 0, pointerId: 1, clientX: x, clientY: y, isTrusted });
+  return {
+    chrome, saved, host, fire, translateBatch: window.translateBatch,
+    change: (key, newValue) => change({ [key]: { newValue } }, "local"),
+    send: (type) => onMessage({ type }, null, () => {}),
+    get active() {
+      let status;
+      onMessage({ type: "get-status" }, null, (value) => { status = value; });
+      return status.active;
+    },
+    press(dx = 0, dy = 0) {
+      fire("pointerdown", 960, 760);
+      fire("pointermove", 960 + dx, 760 + dy);
+      fire("pointerup", 960 + dx, 760 + dy);
+      fire("click", 960 + dx, 760 + dy);
+    },
+  };
+}
+
+test("플로팅 버튼은 기본으로 표시하고 설정 변경을 즉시 반영한다", async () => {
+  const page = await createFloatingPage();
+  assert.equal(page.host().button.textContent, "번역");
+  page.change("showFloatingButton", false);
+  assert.equal(page.host(), undefined);
+  page.send("start-translation");
+  page.change("showFloatingButton", true);
+  assert.equal(page.host().button.textContent, "중지");
+
+  assert.equal((await createFloatingPage({ stored: { showFloatingButton: false } })).host(), undefined);
+  assert.equal((await createFloatingPage({ contentType: "application/pdf" })).host(), undefined);
+});
+
+test("플로팅 버튼은 사용자 클릭으로만 번역을 시작하고 중지하며 팝업 조작도 반영한다", async () => {
+  const page = await createFloatingPage();
+  page.fire("click", 0, 0, false);
+  assert.equal(page.active, false);
+  page.press(2, 2);
+  assert.equal(page.active, true);
+  assert.equal(page.host().button.textContent, "중지");
+  page.press();
+  assert.equal(page.active, false);
+  assert.equal(page.host().button.textContent, "번역");
+  page.send("start-translation");
+  assert.equal(page.host().button.textContent, "중지");
+  page.send("stop-translation");
+  assert.equal(page.host().button.textContent, "번역");
+  assert.deepEqual(page.saved, []);
+});
+
+test("플로팅 버튼을 끌면 번역하지 않고 화면 안의 위치만 저장한다", async () => {
+  const page = await createFloatingPage();
+  page.press(-462, -362);
+  assert.equal(page.active, false);
+  assert.deepEqual(page.saved, [{ floatingButtonPosition: { x: 0.5, y: 0.5 } }]);
+  assert.match(page.host().style.left, /\* 0\.5\)$/);
+  page.press(-5000, 5000);
+  assert.deepEqual(page.saved[1], { floatingButtonPosition: { x: 0, y: 1 } });
+  page.press();
+  assert.equal(page.active, true);
+
+  page.change("floatingButtonPosition", { x: 0.25, y: 5 });
+  assert.match(page.host().style.left, /\* 1\)$/);
+});
+
+test("토스트를 꺼도 번역 오류와 연결 끊김을 플로팅 버튼에 표시한다", async () => {
+  const page = await createFloatingPage({
+    stored: { showProgressToast: false },
+    responses: [{ error: "API 키가 설정되지 않았습니다." }],
+  });
+  page.press();
+  await page.translateBatch([]);
+  const { button } = page.host();
+  assert.equal(page.active, false);
+  assert.equal(button.textContent, "오류");
+  assert.match(button.title, /API 키가 설정되지 않았습니다/);
+  page.press();
+  assert.equal(page.active, true);
+  assert.equal(button.dataset.state, "active");
+  page.press();
+
+  page.chrome.runtime.id = undefined;
+  page.press();
+  assert.equal(page.active, false);
+  assert.match(button.title, /새로 고친 뒤/);
+});

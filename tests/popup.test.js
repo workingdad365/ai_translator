@@ -105,6 +105,17 @@ test("체감 속도를 기본으로 사용하고 세 가지 목적별 배치 설
   }
 });
 
+test("플로팅 버튼은 기본으로 표시하고 끈 설정을 저장하고 복원한다", async () => {
+  const popup = await createPopup();
+  assert.equal(popup.element("show-floating-button").checked, true);
+  popup.element("show-floating-button").checked = false;
+  await popup.emit("show-floating-button", "input");
+  await popup.flush();
+  assert.equal(popup.storage.showFloatingButton, false);
+  const reopened = await createPopup(popup.storage);
+  assert.equal(reopened.element("show-floating-button").checked, false);
+});
+
 test("속도 측정 결과로 최적화 기준별 배치 설정과 타임아웃을 계산한다", async () => {
   const popup = await createPopup();
   const recommend = (profile, preset, timeout = 60) => {

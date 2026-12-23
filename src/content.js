@@ -154,19 +154,27 @@
     if (Number.isInteger(n) && n >= 1 && n <= 10) maxConcurrentBatches = n;
   }
 
-  // 디버그 로그 / 진행 토스트 / 배치 크기 / 문자 수 캡. 저장소에서 읽고,
+  // 디버그 로그 / 진행 토스트 / 플로팅 버튼 / 배치 크기 / 문자 수 캡. 저장소에서 읽고,
   // 팝업에서 변경되면 실시간 반영함.
   let debug = false;
   let showProgressToast = true;
   chrome.storage.local.get(
-    ["debug", "showProgressToast", "batchSize", "maxChars", "concurrency"],
+    [
+      "debug", "showProgressToast", "showFloatingButton", "floatingButtonPosition",
+      "batchSize", "maxChars", "concurrency",
+    ],
   ).then(
-    ({ debug: d, showProgressToast: showToast, batchSize, maxChars, concurrency }) => {
+    ({
+      debug: d, showProgressToast: showToast, showFloatingButton, floatingButtonPosition: position,
+      batchSize, maxChars, concurrency,
+    }) => {
       debug = Boolean(d);
       showProgressToast = showToast !== false;
       applyBatchSize(batchSize);
       applyMaxChars(maxChars);
       applyConcurrency(concurrency);
+      applyFloatingButtonPosition(position);
+      setFloatingButtonVisible(showFloatingButton !== false);
     },
   );
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -178,6 +186,12 @@
         toastEl.style.opacity = "0";
         if (toastTimer) clearTimeout(toastTimer);
       }
+    }
+    if (changes.floatingButtonPosition) {
+      applyFloatingButtonPosition(changes.floatingButtonPosition.newValue);
+    }
+    if (changes.showFloatingButton) {
+      setFloatingButtonVisible(changes.showFloatingButton.newValue !== false);
     }
     if (changes.batchSize) applyBatchSize(changes.batchSize.newValue);
     if (changes.maxChars) applyMaxChars(changes.maxChars.newValue);
@@ -523,7 +537,7 @@
       }
       if (!translatedBlocks.has(el) || appliedBlockStates.get(el)?.overlay) {
         for (const node of mutation.addedNodes || []) {
-          if (node instanceof Element && node !== toastEl) dirtyRoots.add(node);
+          if (node instanceof Element && node !== toastEl && node !== floatingHost) dirtyRoots.add(node);
         }
       }
 
@@ -1442,6 +1456,7 @@
     mutationRoots = new WeakSet();
     observeMutationRoot(document);
 
+    renderFloatingButton();
     showToast("번역을 시작합니다…", "info");
     scanAndObserve();
     // 늦게 렌더되는 페이지를 감안해 재스캔 여유를 둔 뒤, 그래도 대상이 없으면
@@ -1480,6 +1495,7 @@
     // 다음 세션에서 io.observe 재등록이 정상 동작하도록 관찰 집합을 비움.
     observedEls = new WeakSet();
     mutationRoots = new WeakSet();
+    renderFloatingButton();
   }
 
   // ── 화면 우하단 상태 토스트 ─────────────────────────────────────────────
@@ -1496,6 +1512,12 @@
     * @param {"info"|"progress"|"error"} [kind] - 메시지 종류(표시 시간·색상 구분용).
    */
   function showToast(text, kind = "info") {
+    // 토스트를 꺼 두어도 오류 사유를 확인할 수 있도록 플로팅 버튼에는 항상 반영함.
+    const error = kind === "error" ? text : "";
+    if (floatingError !== error) {
+      floatingError = error;
+      renderFloatingButton();
+    }
     if (!showProgressToast) return;
 
     if (!toastEl) {
@@ -1522,6 +1544,7 @@
       document.documentElement.appendChild(toastEl);
     }
 
+    positionToast();
     lastToastKind = kind;
     const isError = kind === "error";
     const isProgress = kind === "progress";
@@ -1539,6 +1562,195 @@
     toastTimer = setTimeout(() => {
       if (toastEl) toastEl.style.opacity = "0";
     }, 1500);
+  }
+
+  // ── 번역 시작/중지 플로팅 버튼 ──────────────────────────────────────────
+  const FLOATING_BUTTON_ID = "__ai-translator-button";
+  const FLOATING_BUTTON_SIZE = 44;
+  const FLOATING_BUTTON_MARGIN = 16;
+  // 이 거리(px) 이하의 이동은 클릭 중 손떨림으로 간주함.
+  const DRAG_THRESHOLD = 4;
+  // 토스트가 표시될 수 있는 우하단 영역 크기(px).
+  const TOAST_AREA_WIDTH = 352;
+  const TOAST_AREA_HEIGHT = 120;
+  const FLOATING_BUTTON_CSS = `
+    button {
+      all: initial;
+      box-sizing: border-box;
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: 2px solid #fff;
+      border-radius: 50%;
+      background: #2563eb;
+      color: #fff;
+      font: 600 13px/1 system-ui, sans-serif;
+      text-align: center;
+      cursor: pointer;
+      user-select: none;
+      touch-action: none;
+      pointer-events: auto;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, .3);
+    }
+    button:hover { filter: brightness(1.15); }
+    button:focus-visible { outline: 3px solid #93c5fd; }
+    button[data-state="active"] { background: #1f2937; }
+    button[data-state="error"] { background: #b91c1c; }
+    :host-context(:fullscreen) button { display: none; }
+    @media print { button { display: none; } }
+  `;
+  let floatingHost = null;
+  let floatingButton = null;
+  let floatingError = ""; // 버튼에 표시할 최근 오류 사유
+  // 이동 가능한 범위 안에서의 위치 비율(0~1). 창 크기가 바뀌어도 화면 안에 유지됨.
+  let floatingPosition = { x: 1, y: 1 };
+  let floatingDrag = null;
+
+  function applyFloatingButtonPosition(value) {
+    if (floatingDrag) return;
+    const valid = [value?.x, value?.y].every((n) => Number.isFinite(n) && n >= 0 && n <= 1);
+    floatingPosition = valid ? { x: value.x, y: value.y } : { x: 1, y: 1 };
+    placeFloatingButton();
+  }
+
+  function placeFloatingButton() {
+    if (!floatingHost) return;
+    const reserved = FLOATING_BUTTON_SIZE + FLOATING_BUTTON_MARGIN * 2;
+    const offset = (ratio) => `calc(${FLOATING_BUTTON_MARGIN}px + (100% - ${reserved}px) * ${ratio})`;
+    floatingHost.style.setProperty("left", offset(floatingPosition.x), "important");
+    floatingHost.style.setProperty("top", offset(floatingPosition.y), "important");
+    positionToast();
+  }
+
+  /** 토스트가 플로팅 버튼과 겹치면 버튼 위쪽으로 올림. */
+  function positionToast() {
+    if (!toastEl) return;
+    let bottom = 16;
+    if (floatingHost) {
+      const rect = floatingHost.getBoundingClientRect();
+      if (rect.right > window.innerWidth - TOAST_AREA_WIDTH &&
+          rect.bottom > window.innerHeight - TOAST_AREA_HEIGHT) {
+        bottom = window.innerHeight - rect.top + 8;
+      }
+    }
+    toastEl.style.bottom = `${bottom}px`;
+  }
+
+  function renderFloatingButton() {
+    if (!floatingButton) return;
+    const action = active ? "번역 중지" : "이 페이지 번역";
+    floatingButton.textContent = active ? "중지" : floatingError ? "오류" : "번역";
+    floatingButton.dataset.state = floatingError ? "error" : active ? "active" : "idle";
+    floatingButton.title = floatingError ? `${floatingError}\n(클릭: ${action})` : `${action} (끌어서 이동)`;
+    floatingButton.setAttribute("aria-label", floatingError ? `${action}. ${floatingError}` : action);
+  }
+
+  function toggleTranslation() {
+    if (active) {
+      stopTranslation();
+      showToast("번역을 중지했습니다.", "info");
+    } else if (!chrome.runtime?.id) {
+      // 확장이 업데이트되거나 다시 로드되면 기존 탭의 스크립트는 연결이 끊김.
+      showToast("확장 프로그램과 연결이 끊겼습니다. 페이지를 새로 고친 뒤 다시 시도하세요.", "error");
+    } else {
+      startTranslation();
+    }
+  }
+
+  function moveFloatingButton(event) {
+    if (!floatingDrag || event.pointerId !== floatingDrag.pointerId) return;
+    const dx = event.clientX - floatingDrag.startX;
+    const dy = event.clientY - floatingDrag.startY;
+    if (!floatingDrag.moved && Math.hypot(dx, dy) <= DRAG_THRESHOLD) return;
+    floatingDrag.moved = true;
+    // 쿼크 모드에서는 body 가 뷰포트 크기를 제공하므로 scrollingElement 를 사용함.
+    const viewport = document.scrollingElement || document.documentElement;
+    const reserved = FLOATING_BUTTON_SIZE + FLOATING_BUTTON_MARGIN * 2;
+    const ratio = (start, delta, length) => Math.min(Math.max(
+      (start + delta - FLOATING_BUTTON_MARGIN) / Math.max(length - reserved, 1), 0), 1);
+    floatingPosition = {
+      x: ratio(floatingDrag.left, dx, viewport.clientWidth),
+      y: ratio(floatingDrag.top, dy, viewport.clientHeight),
+    };
+    placeFloatingButton();
+  }
+
+  /** 드래그를 끝내고 위치를 저장함. 실제로 이동했으면 true 를 반환함. */
+  function finishFloatingDrag(event) {
+    if (!floatingDrag || event.pointerId !== floatingDrag.pointerId) return false;
+    const { moved } = floatingDrag;
+    floatingDrag = null;
+    if (moved && chrome.runtime?.id) {
+      chrome.storage.local.set({ floatingButtonPosition: floatingPosition }).catch((err) => {
+        logError("content/finishFloatingDrag", `failed to save position: ${err.message}`);
+      });
+    }
+    return moved;
+  }
+
+  /**
+   * 플로팅 버튼을 표시하거나 제거함. PDF, 이미지 등 HTML 이 아닌 문서에는 표시하지 않음.
+   *
+   * @param {boolean} visible - 표시 여부.
+   */
+  function setFloatingButtonVisible(visible) {
+    if (!visible) {
+      floatingHost?.remove();
+      floatingHost = floatingButton = floatingDrag = null;
+      positionToast();
+      return;
+    }
+    if (floatingHost || !["text/html", "application/xhtml+xml"].includes(document.contentType)) return;
+
+    // 연결이 끊긴 이전 스크립트가 남긴 버튼을 제거함.
+    document.getElementById(FLOATING_BUTTON_ID)?.remove();
+    floatingHost = document.createElement("div");
+    floatingHost.id = FLOATING_BUTTON_ID;
+    floatingHost.setAttribute("translate", "no");
+    // 버튼이 숨겨진 동안 빈 영역이 클릭을 가로채지 않도록 호스트는 포인터 입력을 받지 않음.
+    const hostStyles = {
+      all: "initial", position: "fixed", display: "block", "z-index": "2147483647",
+      "pointer-events": "none",
+      width: `${FLOATING_BUTTON_SIZE}px`, height: `${FLOATING_BUTTON_SIZE}px`,
+    };
+    for (const [name, value] of Object.entries(hostStyles)) {
+      floatingHost.style.setProperty(name, value, "important");
+    }
+
+    const shadow = floatingHost.attachShadow({ mode: "closed" });
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(FLOATING_BUTTON_CSS);
+    shadow.adoptedStyleSheets = [sheet];
+    floatingButton = document.createElement("button");
+    floatingButton.type = "button";
+    shadow.append(floatingButton);
+
+    let suppressClick = false;
+    floatingButton.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      const { left, top } = floatingHost.getBoundingClientRect();
+      suppressClick = false;
+      floatingDrag = {
+        pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, left, top, moved: false,
+      };
+      floatingButton.setPointerCapture(event.pointerId);
+    });
+    floatingButton.addEventListener("pointermove", moveFloatingButton);
+    floatingButton.addEventListener("pointerup", (event) => { suppressClick = finishFloatingDrag(event); });
+    floatingButton.addEventListener("pointercancel", finishFloatingDrag);
+    floatingButton.addEventListener("click", (event) => {
+      // 페이지 스크립트가 만든 클릭으로 API 비용이 발생하지 않도록 실제 사용자 입력만 허용함.
+      if (!event.isTrusted) return;
+      if (suppressClick) {
+        suppressClick = false;
+        return;
+      }
+      toggleTranslation();
+    });
+
+    renderFloatingButton();
+    document.documentElement.appendChild(floatingHost);
+    placeFloatingButton();
   }
 
   // ── 팝업 → 콘텐츠 스크립트 메시지 처리 ──────────────────────────────────

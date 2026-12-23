@@ -87,6 +87,7 @@ const STORAGE_DEFAULTS = {
   timeoutSec: DEFAULT_TIMEOUT_SEC,
   debug: false,
   showProgressToast: true,
+  showFloatingButton: true,
   apiKey: "",
   model: "",
 };
@@ -129,6 +130,7 @@ const els = {
   timeoutSec: document.getElementById("timeout-sec"),
   debug: document.getElementById("debug"),
   showProgressToast: document.getElementById("show-progress-toast"),
+  showFloatingButton: document.getElementById("show-floating-button"),
   translate: document.getElementById("translate-button"),
   save: document.getElementById("save-button"),
   speedTest: document.getElementById("speed-test-button"),
@@ -887,6 +889,7 @@ async function loadSettings() {
   els.timeoutSec.value = normalizeTimeoutSec(cfg.timeoutSec);
   els.debug.checked = Boolean(cfg.debug);
   els.showProgressToast.checked = cfg.showProgressToast !== false;
+  els.showFloatingButton.checked = cfg.showFloatingButton !== false;
 
   shownProvider = provider;
   fillCredentialFields(provider);
@@ -969,6 +972,7 @@ async function saveSettings(updateForm = true) {
     timeoutSec,
     debug: els.debug.checked,
     showProgressToast: els.showProgressToast.checked,
+    showFloatingButton: els.showFloatingButton.checked,
   });
 
   const cred = credentials[provider] || {};
@@ -1287,6 +1291,7 @@ for (const el of [
   els.timeoutSec,
   els.debug,
   els.showProgressToast,
+  els.showFloatingButton,
 ]) {
   el.addEventListener("input", scheduleAutoSave);
 }
