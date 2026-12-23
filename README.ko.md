@@ -89,7 +89,7 @@ ai_translator/
       gateway.js            # LLM Gateway 프로바이더 (사용자 지정 주소)
   speed_test.txt         # 속도 측정용 예문
   scripts/package.mjs    # 웹스토어 제출용 ZIP 생성
-  store/                 # 개인정보처리방침, 아이콘 원본
+  store/                 # 개인정보처리방침, 웹스토어 등록 자료, 아이콘 원본
   tests/                 # 유닛 테스트
 ```
 

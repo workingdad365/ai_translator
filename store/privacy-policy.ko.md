@@ -1,5 +1,7 @@
 # AI WebPage Translator 개인정보처리방침
 
+[English](privacy-policy.en.md) | **한국어**
+
 운영자: workingdad365
 
 ## 1. 적용 범위

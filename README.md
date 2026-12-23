@@ -87,7 +87,7 @@ ai_translator/
       gateway.js            # LLM Gateway provider (user-defined URL)
   speed_test.txt         # Sample text for the speed test
   scripts/package.mjs    # Builds the ZIP for the Chrome Web Store
-  store/                 # Privacy policy and icon sources
+  store/                 # Privacy policy, Web Store listing materials, and icon sources
   tests/                 # Unit tests
 ```
 

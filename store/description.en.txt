@@ -1,0 +1,33 @@
+Translate web pages into the language you want, with the AI model you choose.
+
+AI WebPage Translator translates the page you are viewing using your own choice of AI service and your own API key. Click the translate button, and the visible text is translated first. Content that appears as you scroll, and posts added to the page later, are translated too.
+
+Features
+- Target languages: Korean, English, Japanese, Chinese (Simplified and Traditional), Spanish, French, German, and Vietnamese
+- Works with OpenAI, Claude, Gemini, OpenRouter, and LLM Gateway (OpenAI-compatible servers such as LiteLLM)
+- Saves an API key and model for each service
+- Fetches model lists and lets you choose an OpenRouter inference provider
+- OpenRouter routing options: fastest (:nitro), cheapest (:floor), or best tool-call quality (:exacto)
+- A separate glossary for each target language, for names and technical terms
+- Tone options for Korean: news style, polite, or casual that keeps each speaker's tone
+- Keeps links and inline HTML structure
+- Adjustable batch size, parallel requests, timeout, and reasoning effort
+- Speed test with bundled sample text, which can tune the batch settings for you
+- Stop at any time and see progress on the page
+- Floating button on the page to start and stop translation (you can move or hide it)
+- English and Korean UI, chosen automatically from your browser language
+
+How to use
+1. Open the extension's settings and choose an AI service.
+2. Enter your API key for that service and the model to use.
+3. Choose the language to translate into. The default is Korean.
+4. On the page you want to translate, click the floating button, or click the extension icon and then "Translate this page".
+5. Scroll down, and newly visible text is translated as well.
+
+Please note
+- You need your own AI service account and a valid API key. LLM Gateway needs a server URL, and an API key only if the server requires one. Usage fees and limits follow the policies of the service you choose.
+- The text and HTML fragments to translate, and instructions such as your glossary, are sent to the AI service you choose. OpenRouter may pass requests to upstream model providers.
+- Your API keys and settings are stored in the extension's local storage in your browser.
+- To translate an already translated page into another language, reload the page first.
+- Text in images, PDFs, and Chrome's internal pages are not supported. Some sites may be only partly translated because of how they are built.
+- AI translations can contain errors.
