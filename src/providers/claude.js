@@ -5,6 +5,7 @@ import {
   computeMaxTokens,
   parseTranslationResponse,
 } from "./openai-compatible.js";
+import { t } from "../i18n.js";
 
 const ENDPOINT = "https://api.anthropic.com/v1/messages";
 const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
@@ -113,10 +114,10 @@ async function attemptTranslate({ apiKey, body, segments, timeoutMs, debug }) {
     const diagnostics = `stop_reason=${data.stop_reason}, output_tokens=${data.usage?.output_tokens ?? "unknown"}, max_tokens=${body.max_tokens}, content length=${content.length}`;
     logDebug(debug, `HTTP ${response.status} in ${Date.now() - startedAt}ms, ${diagnostics}`);
     if (data.stop_reason === "refusal") {
-      throw new Error("Claude가 번역 요청을 거부했습니다.");
+      throw new Error(t("errorClaudeRefusal"));
     }
     if (data.stop_reason === "max_tokens") {
-      throw Object.assign(new Error(`Claude 출력 토큰 상한에 도달했습니다. 배치 크기를 줄여 주세요. (${diagnostics})`), {
+      throw Object.assign(new Error(t("errorClaudeMaxTokens", diagnostics)), {
         code: "output_truncated", retryable: false,
       });
     }
@@ -135,14 +136,14 @@ async function attemptTranslate({ apiKey, body, segments, timeoutMs, debug }) {
 }
 
 /**
- * Claude Messages API로 HTML 세그먼트 배열을 한국어로 번역함.
+ * Claude Messages API로 HTML 세그먼트 배열을 대상 언어로 번역함.
  * 일시 오류는 최대 두 번 재시도하며, 추론 옵션 미지원 시 모델 기본값으로 폴백함.
  *
- * @param {object} params - 공통 번역 설정(API 키, 모델, 세그먼트, 말투, 용어집, 추론, 타임아웃, 디버그).
+ * @param {object} params - 공통 번역 설정(API 키, 모델, 세그먼트, 대상 언어, 말투, 용어집, 추론, 타임아웃, 디버그).
  * @returns {Promise<string[]>} 입력과 동일한 순서의 번역 배열과 토큰 사용량.
  */
 export async function translateSegments({
-  apiKey, model, segments, tone, glossary, reasoningEffort, timeoutMs, debug,
+  apiKey, model, segments, targetLang, tone, glossary, reasoningEffort, timeoutMs, debug,
 }) {
   const requestTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
     ? timeoutMs : DEFAULT_REQUEST_TIMEOUT_MS;
@@ -151,7 +152,7 @@ export async function translateSegments({
   const body = {
     model,
     max_tokens: computeMaxTokens(totalChars),
-    system: buildSystemPrompt({ tone, glossary }),
+    system: buildSystemPrompt({ targetLang, tone, glossary }),
     messages: [{
       role: "user",
       content: JSON.stringify({ segments: Object.fromEntries(

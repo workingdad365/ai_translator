@@ -9,9 +9,11 @@ import { translateSegments as claudeTranslate } from "./providers/claude.js";
 import { translateSegments as openrouterTranslate } from "./providers/openrouter.js";
 import { translateSegments as geminiTranslate } from "./providers/gemini.js";
 import { translateSegments as gatewayTranslate } from "./providers/gateway.js";
+import { DEFAULT_TARGET_LANG, TARGET_LANGUAGES } from "./providers/openai-compatible.js";
+import { t } from "./i18n.js";
 
 // 프로바이더 레지스트리. 향후 확장 시 이 객체에 항목을 추가함.
-// 각 프로바이더는 translateSegments({ apiKey, model, segments, tone, glossary })
+// 각 프로바이더는 translateSegments({ apiKey, model, segments, targetLang, tone, glossary })
 // 시그니처를 따름.
 const PROVIDERS = {
   openai: openaiTranslate,
@@ -24,23 +26,27 @@ const PROVIDERS = {
 const DEFAULT_PROVIDER = "openai";
 
 /**
- * 저장소에서 사용자 설정(프로바이더/자격증명/말투/용어집)을 읽음.
+ * 저장소에서 사용자 설정(프로바이더/자격증명/대상 언어/말투/용어집)을 읽음.
  *
  * API 키와 모델은 프로바이더별로 `credentials[provider] = { apiKey, model }`
  * 형태로 저장함. 과거 단일 형식(최상위 `apiKey`/`model`)으로 저장된 값은
  * openai 자격증명으로 간주하여 하위 호환함.
+ * 용어집은 `glossaries[대상 언어]` 에 저장하며, 과거 단일 `glossary` 는 한국어 용어집으로 간주함.
  *
- * @returns {Promise<{provider: string, apiKey: string, model: string, providerSlug: string, baseUrl: string, tone: string, glossary: string, reasoningEffort: string, timeoutMs: number, debug: boolean}>}
+ * @param {string} [fixedTargetLang] - 저장값 대신 사용할 대상 언어 코드.
+ * @returns {Promise<{provider: string, apiKey: string, model: string, providerSlug: string, baseUrl: string, targetLang: string, tone: string, glossary: string, reasoningEffort: string, timeoutMs: number, debug: boolean}>}
  *   선택된 프로바이더의 설정값. tone 은 "banmal"(기본), "jondaenmal", "casual",
  *   reasoningEffort 는 추론 강도("none" 기본 / "minimal" / "low" / "default"),
  *   timeoutMs 는 요청 타임아웃(ms, 기본 60000), debug 는 상세 로그 여부.
  */
-async function getSettings() {
+async function getSettings(fixedTargetLang) {
   const stored = await chrome.storage.local.get([
     "provider",
     "credentials",
+    "targetLang",
     "tone",
-    "glossary",
+    "glossaries",
+    "glossary", // 레거시 호환용 한국어 용어집
     "reasoningEffort",
     "batchSize", "maxChars", "concurrency",
     "timeoutSec",
@@ -50,6 +56,8 @@ async function getSettings() {
   ]);
 
   const provider = Object.hasOwn(PROVIDERS, stored.provider) ? stored.provider : DEFAULT_PROVIDER;
+  const requestedLang = fixedTargetLang ?? stored.targetLang;
+  const targetLang = Object.hasOwn(TARGET_LANGUAGES, requestedLang) ? requestedLang : DEFAULT_TARGET_LANG;
   const credentials = stored.credentials || {};
   const cred = credentials[provider] || {};
 
@@ -76,8 +84,9 @@ async function getSettings() {
     model,
     providerSlug: provider === "openrouter" ? String(cred.providerSlug || "").trim() : "",
     baseUrl: provider === "gateway" ? String(cred.baseUrl || "").trim() : "",
+    targetLang,
     tone: stored.tone || "banmal",
-    glossary: stored.glossary || "",
+    glossary: stored.glossaries?.[targetLang] || (targetLang === "ko" && stored.glossary) || "",
     reasoningEffort: stored.reasoningEffort || "none",
     // 저장은 초 단위(timeoutSec). 프로바이더에는 ms 로 전달함. 기본 60초.
     timeoutMs: (Number(stored.timeoutSec) || 60) * 1000,
@@ -98,6 +107,7 @@ async function handleTranslate(segments) {
     model,
     providerSlug,
     baseUrl,
+    targetLang,
     tone,
     glossary,
     reasoningEffort,
@@ -106,18 +116,18 @@ async function handleTranslate(segments) {
   } = await getSettings();
 
   if (provider === "gateway" && !baseUrl) {
-    return { error: "게이트웨이 주소가 설정되지 않았습니다. 확장 팝업에서 주소를 입력하세요." };
+    return { error: t("errorNoGatewayUrl") };
   }
   if (provider !== "gateway" && !apiKey) {
-    return { error: "API 키가 설정되지 않았습니다. 확장 팝업에서 키를 입력하세요." };
+    return { error: t("errorNoApiKey") };
   }
   if (!model) {
-    return { error: "모델이 설정되지 않았습니다. 확장 팝업에서 모델명을 입력하세요." };
+    return { error: t("errorNoModel") };
   }
 
   const translate = PROVIDERS[provider];
   if (!translate) {
-    return { error: `지원하지 않는 프로바이더입니다: ${provider}` };
+    return { error: t("errorUnknownProvider", provider) };
   }
 
   const startedAt = Date.now();
@@ -135,6 +145,7 @@ async function handleTranslate(segments) {
       providerSlug,
       baseUrl,
       segments,
+      targetLang,
       tone,
       glossary,
       reasoningEffort,
@@ -186,7 +197,7 @@ const SPEED_TEST_FILE = "speed_test.txt";
 async function loadSpeedTestSegments() {
   const response = await fetch(chrome.runtime.getURL(SPEED_TEST_FILE));
   if (!response.ok) {
-    throw new Error(`속도 측정용 예문을 읽지 못했습니다. (HTTP ${response.status})`);
+    throw new Error(t("errorSampleRead", response.status));
   }
   const text = await response.text();
   return text
@@ -240,15 +251,16 @@ function buildSpeedProbes(segments) {
 // 동봉 예문으로 요청 고정 지연, 문자당 처리 시간, 병렬 처리 능력을 측정함.
 // 팝업은 이 결과로 최적화 기준별 배치 설정을 계산함.
 async function handleSpeedTest() {
-  const settings = await getSettings();
+  // 예문이 영어이므로 측정 기준이 달라지지 않도록 대상 언어를 한국어로 고정함.
+  const settings = await getSettings("ko");
   const { provider, apiKey, model, baseUrl } = settings;
 
-  if (provider === "gateway" && !baseUrl) return { error: "게이트웨이 주소가 설정되지 않았습니다." };
-  if (provider !== "gateway" && !apiKey) return { error: "API 키가 설정되지 않았습니다." };
-  if (!model) return { error: "모델이 설정되지 않았습니다." };
+  if (provider === "gateway" && !baseUrl) return { error: t("errorNoGatewayUrl") };
+  if (provider !== "gateway" && !apiKey) return { error: t("errorNoApiKey") };
+  if (!model) return { error: t("errorNoModel") };
 
   const translate = PROVIDERS[provider];
-  if (!translate) return { error: `지원하지 않는 프로바이더입니다: ${provider}` };
+  if (!translate) return { error: t("errorUnknownProvider", provider) };
 
   let segments;
   try {
@@ -256,7 +268,7 @@ async function handleSpeedTest() {
   } catch (err) {
     return { error: err.message };
   }
-  if (segments.length < 2) return { error: "속도 측정용 예문이 부족합니다." };
+  if (segments.length < 2) return { error: t("errorSampleShort") };
 
   const probes = buildSpeedProbes(segments);
   let outputChars = 0;
@@ -267,7 +279,7 @@ async function handleSpeedTest() {
     const result = await translate({ ...settings, timeoutMs: SPEED_TEST_TIMEOUT_MS, segments: batch });
     const ms = performance.now() - startedAt;
     if (result.length !== batch.length || result.missingIndices?.length) {
-      throw new Error("일부 예문의 번역이 누락되어 속도를 계산할 수 없습니다.");
+      throw new Error(t("errorSampleMissing"));
     }
     outputChars += result.reduce((sum, text) => sum + (text?.length || 0), 0);
     for (const key of Object.keys(usage)) {

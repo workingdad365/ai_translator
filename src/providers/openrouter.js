@@ -7,9 +7,9 @@
 import { createTranslator } from "./openai-compatible.js";
 
 /**
- * OpenRouter Chat Completions 로 세그먼트 배열을 한국어 번역함.
+ * OpenRouter Chat Completions 로 세그먼트 배열을 대상 언어로 번역함.
  * 모델명에는 OpenRouter 슬러그를 사용함(예: "deepseek/deepseek-v4-flash", "anthropic/claude-sonnet-5").
- * 시그니처: translateSegments({ apiKey, model, segments, tone, glossary }) -> Promise<string[]>
+ * 시그니처: translateSegments({ apiKey, model, segments, targetLang, tone, glossary }) -> Promise<string[]>
  */
 export const translateSegments = createTranslator({
   endpoint: "https://openrouter.ai/api/v1/chat/completions",

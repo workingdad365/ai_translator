@@ -191,6 +191,14 @@ body {
   margin-top: 12px;
 }
 
+.target-lang-field {
+  margin-top: 0;
+}
+
+#target-lang-notice {
+  margin-bottom: 8px;
+}
+
 [hidden] {
   display: none !important;
 }
@@ -239,13 +247,6 @@ body {
   min-height: 64px;
   font-family: inherit;
   line-height: 1.5;
-}
-
-.field span code {
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: var(--bg);
-  font-size: 11px;
 }
 
 .model-picker {

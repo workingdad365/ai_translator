@@ -55,6 +55,7 @@ test("Gemini Interactions API 요청을 만들고 model_output 번역을 추출�
       model: "gemini-3.1-flash-lite",
       segments: ["Home", "Models"],
       tone: "banmal",
+      targetLang: "fr",
       glossary: "",
       reasoningEffort: "none",
       timeoutMs: 1000,

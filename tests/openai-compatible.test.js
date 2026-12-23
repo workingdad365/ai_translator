@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildSystemPrompt, computeMaxTokens, createTranslator } from "../src/providers/openai-compatible.js";
+import { buildSystemPrompt, computeMaxTokens, createTranslator, TARGET_LANGUAGES } from "../src/providers/openai-compatible.js";
 import { translateSegments as openrouterTranslate } from "../src/providers/openrouter.js";
 
 /**
@@ -82,6 +82,27 @@ test("빈 용어집에는 기본 고유명사 번역을 적용한다", () => {
   assert.match(prompt, /"Elon Musk" => "일론 머스크"/);
   assert.match(prompt, /"Gemini" => "제미나이"/);
   assert.match(prompt, /"Palantir" => "팔란티어"/);
+});
+
+test("한국어가 아닌 대상 언어에는 한국어 규칙과 말투 및 기본 용어집을 넣지 않는다", () => {
+  for (const [targetLang, language] of Object.entries(TARGET_LANGUAGES)) {
+    if (targetLang === "ko") continue;
+    const prompt = buildSystemPrompt({ targetLang, tone: "jondaenmal", glossary: "" });
+    assert.ok(prompt.includes(`natural, fluent ${language}, treating`));
+    assert.ok(prompt.includes(`already ${language} or should not`));
+    assert.match(prompt, /Match the register of the source text/);
+    assert.doesNotMatch(prompt, /Korean|[가-힣]|fixed terminology/);
+  }
+  const prompt = buildSystemPrompt({ targetLang: "ja", glossary: "Home=ホーム" });
+  assert.match(prompt, /exactly as the given Japanese term/);
+  assert.match(prompt, /"Home" => "ホーム"/);
+});
+
+test("대상 언어가 없거나 지원하지 않는 값이면 한국어 프롬프트를 사용한다", () => {
+  const korean = buildSystemPrompt({ targetLang: "ko", tone: "banmal", glossary: "" });
+  for (const targetLang of [undefined, "", "xx", "toString"]) {
+    assert.equal(buildSystemPrompt({ targetLang, tone: "banmal", glossary: "" }), korean);
+  }
 });
 
 test("완전한 JSON 객체 뒤의 불필요한 닫는 중괄호를 무시한다", async () => {

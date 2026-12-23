@@ -3,174 +3,185 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>AI 웹페이지 번역기</title>
+    <title data-i18n="extName"></title>
     <link rel="stylesheet" href="styles.css">
   </head>
   <body>
     <header class="topbar">
-      <img class="brand-mark" src="icons/icon128.png" alt="AI 웹페이지 번역기 아이콘">
+      <img class="brand-mark" src="icons/icon128.png" alt="" data-i18n-alt="iconAlt">
       <div>
-        <p class="product-name">AI 웹페이지 번역기</p>
-        <h1>한국어 번역</h1>
+        <p class="product-name" data-i18n="extName"></p>
+        <h1 data-i18n="heading"></h1>
       </div>
       <span id="app-version" class="app-version"></span>
     </header>
 
     <main>
-      <button id="translate-button" class="primary-button" type="button">
-        이 페이지 번역
-      </button>
+      <label class="field target-lang-field">
+        <span data-i18n="targetLang"></span>
+        <select id="target-lang">
+          <option value="ko">한국어</option>
+          <option value="en">English</option>
+          <option value="ja">日本語</option>
+          <option value="zh-CN">简体中文</option>
+          <option value="zh-TW">繁體中文</option>
+          <option value="es">Español</option>
+          <option value="fr">Français</option>
+          <option value="de">Deutsch</option>
+          <option value="vi">Tiếng Việt</option>
+        </select>
+      </label>
+      <p id="target-lang-notice" class="field-notice" role="status" aria-live="polite"></p>
+
+      <button id="translate-button" class="primary-button" type="button" data-i18n="translatePage"></button>
       <p id="notice" class="notice" role="status" aria-live="polite"></p>
 
       <div id="current-selection" class="current-selection">
-        <span class="current-selection-label">현재 설정</span>
+        <span class="current-selection-label" data-i18n="currentSettings"></span>
         <span id="current-provider" class="current-selection-value">-</span>
         <span class="current-selection-sep">·</span>
         <span id="current-model" class="current-selection-value">-</span>
       </div>
 
       <details id="settings" class="settings">
-        <summary>설정 (AI 서비스 · API 키 · 모델)</summary>
+        <summary data-i18n="settingsSummary"></summary>
 
         <label class="field">
-          <span>AI 서비스</span>
+          <span data-i18n="aiService"></span>
           <select id="provider">
             <option value="openai">OpenAI</option>
             <option value="claude">Claude</option>
             <option value="gemini">Gemini</option>
             <option value="openrouter">OpenRouter</option>
-            <option value="gateway">LLM Gateway (LiteLLM 등)</option>
+            <option value="gateway" data-i18n="providerGateway"></option>
           </select>
         </label>
 
         <label id="gateway-url-field" class="field" hidden>
-          <span>게이트웨이 주소 (OpenAI 호환 API)</span>
+          <span data-i18n="gatewayUrl"></span>
           <input id="gateway-url" type="url" autocomplete="off" spellcheck="false"
-                 placeholder="예: https://litellm.example.com/v1">
-          <span class="field-notice">경로를 생략하면 /v1을 사용합니다. 추론 강도는 가장 낮은 값으로 자동 설정됩니다.</span>
+                 data-i18n-placeholder="gatewayUrlPlaceholder">
+          <span class="field-notice" data-i18n="gatewayUrlHint"></span>
         </label>
 
         <label class="field">
-          <span>API 키</span>
+          <span data-i18n="apiKey"></span>
           <input id="api-key" type="password" autocomplete="off" spellcheck="false"
                  placeholder="sk-...">
         </label>
 
         <div class="field">
-          <span id="model-label">모델</span>
+          <span id="model-label" data-i18n="model"></span>
           <div class="model-picker">
             <input id="model" type="text" aria-labelledby="model-label" aria-controls="model-list" autocomplete="off"
-                   spellcheck="false" placeholder="예: gpt-5.4-mini">
-            <button id="fetch-models-button" class="secondary-button" type="button">
-              모델 가져오기
-            </button>
+                   spellcheck="false" data-i18n-placeholder="modelHint|gpt-5.4-mini">
+            <button id="fetch-models-button" class="secondary-button" type="button" data-i18n="fetchModels"></button>
           </div>
-          <select id="model-list" class="search-results" size="6" aria-label="조회한 모델 목록" hidden></select>
+          <select id="model-list" class="search-results" size="6" data-i18n-label="modelList" hidden></select>
           <p id="model-notice" class="field-notice" role="status" aria-live="polite"></p>
         </div>
 
         <label id="openrouter-routing-field" class="field" hidden>
-          <span>OpenRouter 라우팅 옵션 (모델 접미사)</span>
+          <span data-i18n="routing"></span>
           <select id="openrouter-routing">
-            <option value="">기본 (추가 정렬 없음)</option>
-            <option value="nitro">속도 우선 (:nitro)</option>
-            <option value="floor">가격 우선 (:floor)</option>
-            <option value="exacto">도구 호출 품질 우선 (:exacto)</option>
+            <option value="" data-i18n="routingDefault"></option>
+            <option value="nitro" data-i18n="routingNitro"></option>
+            <option value="floor" data-i18n="routingFloor"></option>
+            <option value="exacto" data-i18n="routingExacto"></option>
           </select>
-          <span class="field-notice">실행 제공자 지정 시 해당 범위에서 적용됩니다. :nitro·:floor는 서비스 티어에 따라 요금이 달라질 수 있습니다.</span>
+          <span class="field-notice" data-i18n="routingHint"></span>
         </label>
 
         <div id="openrouter-provider-field" class="field" hidden>
-          <span id="provider-label">OpenRouter 실행 제공자 (선택)</span>
+          <span id="provider-label" data-i18n="inferenceProvider"></span>
           <input id="openrouter-provider" type="text" aria-labelledby="provider-label"
                  aria-controls="openrouter-provider-list" autocomplete="off"
-                 spellcheck="false" placeholder="비워 두면 자동 라우팅">
+                 spellcheck="false" data-i18n-placeholder="inferenceProviderPlaceholder">
           <select id="openrouter-provider-list" class="search-results" size="4"
-                  aria-label="조회한 실행 제공자 목록" hidden></select>
+                  data-i18n-label="inferenceProviderList" hidden></select>
           <span id="openrouter-provider-notice" class="field-notice" role="status" aria-live="polite"></span>
         </div>
 
-        <label class="field">
-          <span>말투</span>
+        <label id="tone-field" class="field">
+          <span data-i18n="tone"></span>
           <select id="tone">
-            <option value="banmal">반말 (기사체 · 일관 평서형)</option>
-            <option value="jondaenmal">존댓말 (합니다체)</option>
-            <option value="casual">캐주얼체 (게시판 · 화자별 말투 유지)</option>
+            <option value="banmal" data-i18n="toneBanmal"></option>
+            <option value="jondaenmal" data-i18n="toneJondaenmal"></option>
+            <option value="casual" data-i18n="toneCasual"></option>
           </select>
         </label>
 
         <label id="reasoning-field" class="field">
-          <span>추론 강도 (reasoning · 낮을수록 빠름)</span>
+          <span data-i18n="reasoning"></span>
           <select id="reasoning-effort">
-            <option value="none">없음 (권장 · 추론 비활성 · 가장 빠름)</option>
-            <option value="minimal">최소</option>
-            <option value="low">낮음</option>
-            <option value="default">모델 기본값 (파라미터 미전송)</option>
+            <option value="none" data-i18n="reasoningNone"></option>
+            <option value="minimal" data-i18n="reasoningMinimal"></option>
+            <option value="low" data-i18n="reasoningLow"></option>
+            <option value="default" data-i18n="reasoningDefault"></option>
           </select>
         </label>
 
         <label class="field">
-          <span>용어집 (한 줄에 하나: <code>원문=번역</code>)</span>
-          <textarea id="glossary" rows="4" autocomplete="off" spellcheck="false"
-                    placeholder="Sam Altman=샘 올트먼&#10;Elon Musk=일론 머스크"></textarea>
+          <span id="glossary-label"></span>
+          <textarea id="glossary" rows="4" autocomplete="off" spellcheck="false"></textarea>
         </label>
 
         <label class="field">
-          <span>최적화 기준</span>
+          <span data-i18n="preset"></span>
           <select id="batch-preset">
-            <option value="speed">체감 속도 우선 (기본값)</option>
-            <option value="balanced">균형</option>
-            <option value="cost">비용 절감 우선</option>
-            <option value="custom" disabled hidden>직접 설정</option>
+            <option value="speed" data-i18n="presetSpeedDefault"></option>
+            <option value="balanced" data-i18n="presetBalanced"></option>
+            <option value="cost" data-i18n="presetCost"></option>
+            <option value="custom" disabled hidden data-i18n="presetCustom"></option>
           </select>
         </label>
-        <p id="batch-preset-notice" class="field-notice">선택하면 아래 세 값이 함께 변경됩니다. 속도 측정을 하면 현재 모델에 맞춰 값을 다시 계산합니다.</p>
+        <p id="batch-preset-notice" class="field-notice" data-i18n="presetNotice"></p>
 
         <label class="field">
-          <span>배치 크기 (한 요청당 세그먼트 수, 1~100)</span>
+          <span data-i18n="batchSize"></span>
           <input id="batch-size" type="number" min="1" max="100" step="1"
-                 inputmode="numeric" placeholder="기본값 10">
+                 inputmode="numeric" data-i18n-placeholder="defaultValue|10">
         </label>
 
         <label class="field">
-          <span>배치 문자 수 캡 (한 요청당 최대 문자, 500~20000)</span>
+          <span data-i18n="maxChars"></span>
           <input id="max-chars" type="number" min="500" max="20000" step="100"
-                 inputmode="numeric" placeholder="기본값 1000">
+                 inputmode="numeric" data-i18n-placeholder="defaultValue|1000">
         </label>
 
         <label class="field">
-          <span>동시 실행 수 (1~10, 요청 제한 오류가 나면 낮추세요)</span>
+          <span data-i18n="concurrency"></span>
           <input id="concurrency" type="number" min="1" max="10" step="1"
-                 inputmode="numeric" placeholder="기본값 5">
+                 inputmode="numeric" data-i18n-placeholder="defaultValue|5">
         </label>
 
         <label class="field">
-          <span>요청 타임아웃 (10~300초, 초과한 배치만 건너뜀)</span>
+          <span data-i18n="timeout"></span>
           <input id="timeout-sec" type="number" min="10" max="300" step="5"
-                 inputmode="numeric" placeholder="예: 60">
+                 inputmode="numeric" data-i18n-placeholder="exampleValue|60">
         </label>
 
         <label class="field-check">
           <input id="debug" type="checkbox">
-          <span>디버그 로그 (콘솔에 요청·응답 상세 출력)</span>
+          <span data-i18n="debugLog"></span>
         </label>
 
         <label class="field-check">
           <input id="show-progress-toast" type="checkbox" checked>
-          <span>진행 상황 토스트 (페이지 우하단 알림 표시)</span>
+          <span data-i18n="progressToast"></span>
         </label>
 
         <label class="field-check">
           <input id="show-floating-button" type="checkbox" checked>
-          <span>플로팅 버튼 (페이지에 번역 시작/중지 버튼 표시, 끌어서 이동)</span>
+          <span data-i18n="floatingButton"></span>
         </label>
 
-        <button id="save-button" class="secondary-button" type="button">설정 저장</button>
+        <button id="save-button" class="secondary-button" type="button" data-i18n="saveSettings"></button>
         <p id="save-notice" class="notice" role="status" aria-live="polite"></p>
 
         <div class="field">
-          <span>속도 측정 (요청 5회 발생, 결과에 맞춰 최적화 기준의 값을 자동 조정)</span>
-          <button id="speed-test-button" class="secondary-button" type="button">속도 측정</button>
+          <span data-i18n="speedTestLabel"></span>
+          <button id="speed-test-button" class="secondary-button" type="button" data-i18n="speedTest"></button>
           <p id="speed-notice" class="field-notice" role="status" aria-live="polite"></p>
         </div>
       </details>

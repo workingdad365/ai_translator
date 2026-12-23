@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { createI18n } from "./i18n-mock.js";
 
 const source = await readFile(new URL("../popup.js", import.meta.url), "utf8");
 
@@ -23,6 +24,8 @@ async function createPopup(stored = {}, items = [], endpointFetch = async () => 
     };
   }
   const document = {
+    documentElement: {},
+    querySelectorAll() { return []; },
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, createElement());
       return elements.get(id);
@@ -52,6 +55,7 @@ async function createPopup(stored = {}, items = [], endpointFetch = async () => 
     document,
     window: { addEventListener() {} },
     chrome: {
+      i18n: createI18n(),
       storage: { local: {
         async get(defaults) { return { ...defaults, ...storage }; },
         async set(values) { Object.assign(storage, structuredClone(values)); },
@@ -825,4 +829,40 @@ test("스크립트를 주입할 수 없는 페이지는 번역 불가 안내를 
   await popup.run("startTranslation()");
   assert.match(popup.element("notice").textContent, /이 페이지에서는 번역을 실행할 수 없습니다/);
   assert.equal(closed, 0);
+});
+
+test("기존 용어집을 한국어 용어집으로 옮기고 대상 언어별로 따로 저장한다", async () => {
+  const popup = await createPopup({ glossary: "Home=홈", tone: "jondaenmal" });
+  const glossary = popup.element("glossary");
+  assert.equal(popup.element("target-lang").value, "ko");
+  assert.equal(glossary.value, "Home=홈");
+  assert.equal(popup.element("tone-field").hidden, false);
+
+  await popup.emit("target-lang", "change", "ja");
+  assert.equal(glossary.value, "");
+  assert.equal(popup.element("tone-field").hidden, true);
+  assert.match(popup.element("target-lang-notice").textContent, /새로 고친 뒤/);
+  await popup.emit("glossary", "input", "Home=ホーム");
+  await popup.flush();
+  assert.equal(popup.storage.targetLang, "ja");
+  assert.equal(popup.storage.tone, "jondaenmal");
+  assert.deepEqual(popup.storage.glossaries, { ko: "Home=홈", ja: "Home=ホーム" });
+
+  const reopened = await createPopup(popup.storage);
+  assert.equal(reopened.element("target-lang").value, "ja");
+  assert.equal(reopened.element("glossary").value, "Home=ホーム");
+  await reopened.emit("target-lang", "change", "ko");
+  assert.equal(reopened.element("glossary").value, "Home=홈");
+  assert.equal(reopened.element("tone-field").hidden, false);
+});
+
+test("한국어 외의 용어집은 비워 둘 수 있고 한국어 용어집만 기본값으로 복원한다", async () => {
+  const popup = await createPopup({ targetLang: "en", glossaries: { en: "가=A" } });
+  await popup.emit("glossary", "input", "");
+  await popup.run("saveSettings()");
+  assert.equal(popup.storage.glossaries.en, "");
+  await popup.emit("target-lang", "change", "ko");
+  await popup.emit("glossary", "input", "");
+  await popup.run("saveSettings()");
+  assert.match(popup.storage.glossaries.ko, /Sam Altman=샘 올트먼/);
 });

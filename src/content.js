@@ -1,5 +1,5 @@
 // 콘텐츠 스크립트
-// 팝업의 "번역 시작" 신호를 받아 현재 페이지의 텍스트를 한국어로 치환함.
+// 팝업의 "번역 시작" 신호를 받아 현재 페이지의 텍스트를 설정한 언어로 치환함.
 // - 번역 단위는 "leaf 블록 요소"(p, li, h1~h6 등 블록 자식이 없는 블록)이며,
 //   해당 요소의 innerHTML 을 번역함. SVG/수식/코드 블록 같은 제외 하위 트리는
 //   플레이스홀더로 축약했다가 응답 적용 시 원본 DOM 으로 복원함. 문장 중간에
@@ -11,6 +11,19 @@
 (() => {
   if (window.__aiTranslatorLoaded) return;
   window.__aiTranslatorLoaded = true;
+
+  // UI 문구. 확장이 업데이트되어 연결이 끊기면 chrome.i18n 을 호출할 수 없으므로
+  // 시작할 때 모두 읽어 두고, 치환 위치는 {1} 형태로 남겨 표시할 때 값을 넣음.
+  const MESSAGES = Object.fromEntries([
+    "toastStart", "toastProgress", "toastPartial", "toastSkipped", "toastNothing", "toastDone",
+    "toastError", "toastUnknownError", "toastNoText", "toastAlreadyTranslated", "toastStopped",
+    "toastDisconnected", "toastClose", "translatePage", "stopTranslation",
+    "buttonTranslate", "buttonStop", "buttonError", "buttonErrorHint", "buttonDragHint",
+  ].map((key) => [key, chrome.i18n.getMessage(key, ["{1}", "{2}", "{3}"])]));
+
+  function t(key, ...subs) {
+    return MESSAGES[key].replace(/\{(\d)\}/g, (_, index) => subs[index - 1]);
+  }
 
   // 번역 대상에서 제외할 태그. 이 태그 자체 또는 그 내부 텍스트는 번역하지 않음.
   const SKIP_TAGS = new Set([
@@ -115,6 +128,7 @@
   let inFlightBatches = 0; // 현재 진행 중인 번역 요청(배치) 수
   let pendingReapplies = 0; // 페이지 재렌더 후 번역문 재적용 대기 수
   let translatedBlockCount = 0; // 현재 세션에서 완료된 블록 수(표시용)
+  let translatedOnPage = false; // 이전 세션에서 이 페이지에 번역을 적용했는지 여부
   let foundBlockCount = 0; // 현재 세션에서 번역 대상으로 판정한 블록 수(0건 안내용)
   let emptyCheckTimer = null; // 번역 대상 0건 안내 확인 타이머
   let io = null; // IntersectionObserver
@@ -199,7 +213,7 @@
       applyConcurrency(changes.concurrency.newValue);
       drainJobs();
     }
-    if (["provider", "credentials", "tone", "glossary", "reasoningEffort", "apiKey", "model"]
+    if (["provider", "credentials", "targetLang", "tone", "glossaries", "glossary", "reasoningEffort", "apiKey", "model"]
       .some((key) => changes[key])) clearCaches();
   });
 
@@ -1235,24 +1249,26 @@
     if (translatedBlockCount > 0 && firstAppliedMs === null) firstAppliedMs = performance.now() - startedAtMs;
     if (inFlightBatches > 0 || pendingReapplies > 0 || jobs.length || pendingBlocks.size) {
       showToast(
-        `번역 중… 요청 ${inFlightBatches}개, 화면 적용 ${pendingReapplies}개 대기, ` +
-          `${translatedBlockCount.toLocaleString()}개 블록 완료`,
+        t("toastProgress", inFlightBatches, pendingReapplies, translatedBlockCount.toLocaleString()),
         "progress",
       );
     } else if (translatedBlockCount > 0 || failedBlocks.size > 0 || skippedCount > 0) {
       const failedBlockCount = takeVisibleFailureCount();
       if (failedBlockCount > 0) {
         showToast(
-          `번역 ${translatedBlockCount.toLocaleString()}개 적용 / 현재 화면 ${failedBlockCount.toLocaleString()}개 미적용`,
+          t("toastPartial", translatedBlockCount.toLocaleString(), failedBlockCount.toLocaleString()),
           "info",
         );
       } else if (skippedCount) {
-        showToast(`번역 ${translatedBlockCount}개 적용 / ${skippedCount}개 원문 유지`, "info");
+        showToast(t("toastSkipped", translatedBlockCount, skippedCount), "info");
       } else if (!translatedBlockCount) {
-        showToast("현재 화면에 번역할 내용이 없습니다.", "info");
+        showToast(t("toastNothing"), "info");
       } else {
         const total = (performance.now() - startedAtMs) / 1000;
-        showToast(`번역 완료 (${translatedBlockCount.toLocaleString()}개 블록) / 첫 적용 ${(firstAppliedMs / 1000).toFixed(2)}초 / 세션 ${total.toFixed(2)}초`, "info");
+        showToast(
+          t("toastDone", translatedBlockCount.toLocaleString(), (firstAppliedMs / 1000).toFixed(2), total.toFixed(2)),
+          "info",
+        );
       }
     }
   }
@@ -1357,13 +1373,13 @@
         // 서비스 워커 미응답 등
         const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
         logError("content/translateBatch", `sendMessage failed: ${err.message}`);
-        showToast(`번역 오류 (${elapsedSec}초): ${err.message}`, "error");
+        showToast(t("toastError", elapsedSec, err.message), "error");
         return;
       }
 
       const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
       if (!resp || resp.error) {
-        const reason = resp?.error ?? "알 수 없는 오류(서비스 워커 무응답)";
+        const reason = resp?.error ?? t("toastUnknownError");
         if (resp?.errorCode === "timeout") {
           log("content/translateBatch", `batch timed out after ${elapsedSec}s; keeping original`, resp.requestStats);
           blocks.forEach(skipGroup);
@@ -1379,7 +1395,7 @@
           blocks.forEach(skipGroup);
           return;
         }
-        showToast(`번역 오류 (${elapsedSec}초): ${reason}`, "error");
+        showToast(t("toastError", elapsedSec, reason), "error");
         // 오류가 발생하면 세션을 멈춰 반복 실패/과금을 방지함.
         stopTranslation();
         return;
@@ -1438,6 +1454,7 @@
     startedAtMs = performance.now();
     firstAppliedMs = null;
     // 새 세션 시작 시 진행 집계와 토스트 상태를 초기화함.
+    if (translatedBlockCount > 0) translatedOnPage = true;
     inFlightBatches = 0;
     pendingReapplies = 0;
     translatedBlockCount = 0;
@@ -1457,7 +1474,7 @@
     observeMutationRoot(document);
 
     renderFloatingButton();
-    showToast("번역을 시작합니다…", "info");
+    showToast(t("toastStart"), "info");
     scanAndObserve();
     // 늦게 렌더되는 페이지를 감안해 재스캔 여유를 둔 뒤, 그래도 대상이 없으면
     // 아무 토스트도 뜨지 않아 멈춘 것처럼 보이므로 원인을 알림.
@@ -1467,7 +1484,7 @@
       if (!foundBlockCount) scanAndObserve();
       if (foundBlockCount === 0 && translatedBlockCount === 0) {
         showToast(
-          "번역할 텍스트를 찾지 못했습니다(본문이 이미지·캠버스이거나 접근할 수 없는 구조일 수 있음).",
+          t(translatedOnPage ? "toastAlreadyTranslated" : "toastNoText"),
           "error",
         );
       }
@@ -1548,8 +1565,8 @@
     lastToastKind = kind;
     const isError = kind === "error";
     const isProgress = kind === "progress";
-    toastEl.textContent = isError ? `${text} (클릭하여 닫기)` : text;
-    toastEl.title = isError ? "클릭하여 닫기" : "";
+    toastEl.textContent = isError ? `${text} (${t("toastClose")})` : text;
+    toastEl.title = isError ? t("toastClose") : "";
     toastEl.style.background = isError ? "#b91c1c" : "#1f2937";
     toastEl.style.opacity = "1";
     // 오류일 때만 클릭 가능(닫기)하도록 포인터 이벤트를 켬.
@@ -1638,20 +1655,22 @@
 
   function renderFloatingButton() {
     if (!floatingButton) return;
-    const action = active ? "번역 중지" : "이 페이지 번역";
-    floatingButton.textContent = active ? "중지" : floatingError ? "오류" : "번역";
+    const action = t(active ? "stopTranslation" : "translatePage");
+    floatingButton.textContent = t(active ? "buttonStop" : floatingError ? "buttonError" : "buttonTranslate");
     floatingButton.dataset.state = floatingError ? "error" : active ? "active" : "idle";
-    floatingButton.title = floatingError ? `${floatingError}\n(클릭: ${action})` : `${action} (끌어서 이동)`;
+    floatingButton.title = floatingError
+      ? `${floatingError}\n${t("buttonErrorHint", action)}`
+      : `${action} ${t("buttonDragHint")}`;
     floatingButton.setAttribute("aria-label", floatingError ? `${action}. ${floatingError}` : action);
   }
 
   function toggleTranslation() {
     if (active) {
       stopTranslation();
-      showToast("번역을 중지했습니다.", "info");
+      showToast(t("toastStopped"), "info");
     } else if (!chrome.runtime?.id) {
       // 확장이 업데이트되거나 다시 로드되면 기존 탭의 스크립트는 연결이 끊김.
-      showToast("확장 프로그램과 연결이 끊겼습니다. 페이지를 새로 고친 뒤 다시 시도하세요.", "error");
+      showToast(t("toastDisconnected"), "error");
     } else {
       startTranslation();
     }
@@ -1760,7 +1779,7 @@
       sendResponse({ ok: true });
     } else if (msg?.type === "stop-translation") {
       stopTranslation();
-      showToast("번역을 중지했습니다.", "info");
+      showToast(t("toastStopped"), "info");
       sendResponse({ ok: true });
     } else if (msg?.type === "get-status") {
       // 팝업이 현재 페이지의 번역 세션 활성 여부를 조회함.

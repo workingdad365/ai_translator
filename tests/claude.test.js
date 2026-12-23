@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { translateSegments } from "../src/providers/claude.js";
+import { createI18n } from "./i18n-mock.js";
+
+globalThis.chrome = { i18n: createI18n() };
 
 const params = {
   apiKey: "test-key", model: "claude-haiku-4-5", segments: ["Home", "Models"],

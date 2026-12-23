@@ -3,19 +3,43 @@
 // 일부 헤더만 다름), 이 모듈이 실제 번역 로직을 담당하고 각 프로바이더 파일은
 // 엔드포인트/추가 헤더만 지정하는 얇은 래퍼로 구성함.
 
+// 지원하는 번역 대상 언어. 키는 저장소에 저장하는 코드, 값은 프롬프트에 넣는 영어 이름.
+// 언어를 추가하면 popup.html 의 target-lang 선택지에도 등록해야 함.
+export const TARGET_LANGUAGES = {
+  ko: "Korean",
+  en: "English",
+  ja: "Japanese",
+  "zh-CN": "Simplified Chinese",
+  "zh-TW": "Traditional Chinese",
+  es: "Spanish",
+  fr: "French",
+  de: "German",
+  vi: "Vietnamese",
+};
+export const DEFAULT_TARGET_LANG = "ko";
+
+// 인라인 태그 위치 규칙. 한국어는 어순 차이가 커서 예시를 함께 제공함.
+const KOREAN_WORD_ORDER_RULE =
+  "Korean word order differs from English, so you MUST move each inline tag to wrap the Korean words that correspond to the " +
+  "SAME content it originally wrapped. Example: `Meta has <a href=\"x\">deactivated</a> the tool` -> " +
+  "`메타는 그 도구를 <a href=\"x\">비활성화</a>했다`. Keep the tag balanced (matching open/close) and around the translated equivalent.";
+const wordOrderRule = (language) =>
+  `Word order may differ between the source language and ${language}, so you MUST move each inline tag to wrap the ${language} words ` +
+  "that correspond to the SAME content it originally wrapped. Keep the tag balanced (matching open/close) and around the translated equivalent.";
+
 // 번역 지시용 시스템 프롬프트의 공통 기본 규칙.
 // 각 세그먼트는 블록 요소(p, li, h1~h6 등)의 innerHTML 조각이며, 문장 중간에
-// <a>/<em>/<strong> 등 인라인 태그가 섞여 있을 수 있음. 텍스트만 한국어로
-// 번역하고 태그/속성은 그대로 보존하되, 한국어 어순에 맞게 태그 위치를 옮기도록
+// <a>/<em>/<strong> 등 인라인 태그가 섞여 있을 수 있음. 텍스트만 대상 언어로
+// 번역하고 태그/속성은 그대로 보존하되, 대상 언어 어순에 맞게 태그 위치를 옮기도록
 // 지시함. 이렇게 해야 인라인 태그로 쪼개진 한 문장이 조각나지 않고 자연스럽게 번역됨.
 // 세그먼트를 배열이 아닌 "인덱스 키" 객체로 주고받아, 모델이 세그먼트를 병합/분할/
 // 누락해도 키 기준으로 원문과 정렬을 유지할 수 있게 함(개수 어긋남으로 인한 배치
 // 전체 폐기 방지).
-const BASE_RULES = [
+const baseRules = (language) => [
   "You are a professional translator specializing in web page content.",
   "Each segment is an HTML fragment (the inner HTML of a single block element). " +
     "It may be plain text, or it may contain inline tags such as <a>, <em>, <strong>, <span>, <code>, <sup>, <br>.",
-  "Translate the human-readable text into natural, fluent Korean, treating the WHOLE fragment as one continuous sentence/paragraph. " +
+  `Translate the human-readable text into natural, fluent ${language}, treating the WHOLE fragment as one continuous sentence/paragraph. ` +
     "Do NOT translate each tag's text in isolation — read across the tags so the result reads naturally.",
   "Translate EVERY human-readable sentence, heading, title, question, caption, label, and UI phrase regardless of " +
     "its length or word count. Do not leave text unchanged merely because it is short, fragmentary, a heading, " +
@@ -25,9 +49,7 @@ const BASE_RULES = [
   "NEVER delete an <a> element or unwrap it into plain text. Every <a> in a segment MUST appear in that segment's " +
     "translation with its href value byte-for-byte identical. If the link text is a bare URL, keep the URL as-is and " +
     "keep it inside the same <a> element.",
-  "Korean word order differs from English, so you MUST move each inline tag to wrap the Korean words that correspond to the " +
-    "SAME content it originally wrapped. Example: `Meta has <a href=\"x\">deactivated</a> the tool` -> " +
-    "`메타는 그 도구를 <a href=\"x\">비활성화</a>했다`. Keep the tag balanced (matching open/close) and around the translated equivalent.",
+  language === TARGET_LANGUAGES.ko ? KOREAN_WORD_ORDER_RULE : wordOrderRule(language),
   "Do NOT translate or alter the text inside <code> elements, and leave numbers, URLs, and untranslatable proper nouns unchanged.",
   "An empty <span data-ai-translator-protected=\"TOKEN\"></span> is an opaque placeholder for protected page content. " +
     "Preserve each such element and its attribute value EXACTLY, keep it empty, and never duplicate or remove it.",
@@ -36,11 +58,11 @@ const BASE_RULES = [
   'Return ONLY a JSON object of the form {"translations": {"0": "...", "1": "...", ...}}.',
   "The translations object MUST use EXACTLY the same set of keys as the input segments — one translated HTML fragment per key.",
   "NEVER merge multiple segments into one, split one segment into several, drop a key, add new keys, or leave a value empty.",
-  "If a segment is already Korean or should not be translated (e.g. only code or a bare number), return it unchanged under its key.",
+  `If a segment is already ${language} or should not be translated (e.g. only code or a bare number), return it unchanged under its key.`,
   "Do not add any explanation or extra keys.",
 ];
 
-// 말투(문체) 지침. 고정 말투 모드는 페이지 전체에 같은 문체를 적용하고,
+// 말투(문체) 지침. 대상 언어가 한국어일 때만 사용함. 고정 말투 모드는 페이지 전체에 같은 문체를 적용하고,
 // 캐주얼 모드는 게시물·댓글 화자별 격식과 태도의 차이를 유지함.
 const TONE_INSTRUCTIONS = {
   // 반말(해라체): 친구에게 말하는 구어체가 아니라, 한국 신문·통신사 기사에서 쓰는
@@ -86,7 +108,12 @@ const TONE_INSTRUCTIONS = {
     "If the source itself is rude or profane, preserve its intent without making it harsher. Use mainstream internet expressions sparingly and only when natural.",
 };
 
+// 한국어 외의 언어에는 말투를 지정하지 않고 원문의 격식을 따르게 함.
+const SOURCE_REGISTER_INSTRUCTION =
+  "Match the register of the source text (formality, tone, and attitude), and keep it consistent for each apparent speaker or author.";
+
 const DEFAULT_TONE = "banmal";
+// 한국어 용어집이 비어 있을 때 적용하는 기본 용어집.
 const DEFAULT_GLOSSARY = [
   "Sam Altman=샘 올트먼",
   "Elon Musk=일론 머스크",
@@ -124,25 +151,31 @@ function parseGlossary(glossary) {
 }
 
 /**
- * 말투/용어집 설정을 반영한 시스템 프롬프트 문자열을 생성함.
+ * 대상 언어/말투/용어집 설정을 반영한 시스템 프롬프트 문자열을 생성함.
  *
  * @param {object} params - 프롬프트 구성 옵션.
- * @param {string} [params.tone] - 말투 키("banmal", "jondaenmal", "casual"). 미지정 시 기본 반말.
- * @param {string} [params.glossary] - 용어집 원문(줄 단위 매핑 문자열).
+ * @param {string} [params.targetLang] - 대상 언어 코드(TARGET_LANGUAGES 의 키). 미지정 또는 미지원 시 한국어.
+ * @param {string} [params.tone] - 말투 키("banmal", "jondaenmal", "casual"). 미지정 시 기본 반말. 한국어에만 적용함.
+ * @param {string} [params.glossary] - 대상 언어의 용어집 원문(줄 단위 매핑 문자열).
  * @returns {string} 번역 요청에 사용할 시스템 프롬프트.
  */
-export function buildSystemPrompt({ tone, glossary }) {
-  const parts = [BASE_RULES.join(" ")];
+export function buildSystemPrompt({ targetLang, tone, glossary }) {
+  const lang = Object.hasOwn(TARGET_LANGUAGES, targetLang) ? targetLang : DEFAULT_TARGET_LANG;
+  const language = TARGET_LANGUAGES[lang];
+  const isKorean = lang === "ko";
+  const parts = [baseRules(language).join(" ")];
 
-  parts.push(TONE_INSTRUCTIONS[tone] ?? TONE_INSTRUCTIONS[DEFAULT_TONE]);
+  parts.push(isKorean
+    ? TONE_INSTRUCTIONS[tone] ?? TONE_INSTRUCTIONS[DEFAULT_TONE]
+    : SOURCE_REGISTER_INSTRUCTION);
 
-  const effectiveGlossary = glossary?.trim() || DEFAULT_GLOSSARY;
+  const effectiveGlossary = glossary?.trim() || (isKorean ? DEFAULT_GLOSSARY : "");
   const pairs = parseGlossary(effectiveGlossary);
   if (pairs.length > 0) {
     const lines = [
       "Apply the following fixed terminology mapping. " +
         "Whenever a source term (left) appears in a segment, you MUST render it " +
-        "exactly as the given Korean term (right), matching surrounding grammar:",
+        `exactly as the given ${language} term (right), matching surrounding grammar:`,
     ];
     for (const [source, target] of pairs) {
       lines.push(`- "${source}" => "${target}"`);
@@ -251,7 +284,7 @@ const RETRY_BASE_DELAY_MS = 1000;
 // 이 값에는 (GPT-5 계열의) 추론 토큰까지 포함되므로, 잘림을 막기 위해 넉넉히 잡음.
 // 목적은 상한을 "충분히 높게" 보장하는 것(일부 프로바이더의 낮은 기본 상한으로 인한
 // 잘림 방지)이지, 출력을 조이는 것이 아님.
-const OUTPUT_TOKENS_PER_CHAR = 1.3; // 입력 문자당 예상 출력 토큰(한국어, 보수적)
+const OUTPUT_TOKENS_PER_CHAR = 1.3; // 입력 문자당 예상 출력 토큰(보수적)
 const MAX_TOKENS_BUFFER = 3000; // 추론/안전 여유분
 const MAX_TOKENS_FLOOR = 2000; // 하한(작은 배치도 추론 여유 확보)
 // 상한. 모델의 최대 출력 토큰을 넘는 값은 요청 자체가 400으로 거부됨(예: 128000).
@@ -830,8 +863,8 @@ async function attemptTranslate({ endpoint, headers, bodyStr, label, debug, wher
  * @param {boolean} [config.supportsResponseFormat] - `response_format={type:"json_object"}`
  *   전송 여부. false 면 처음부터 생략함(json_object 를 거부하거나 별도 스키마를 요구하는
  *   프로바이더 대비). 기본값 true.
- * @returns {(params: {apiKey: string, model: string, segments: string[], tone?: string, glossary?: string, reasoningEffort?: string, debug?: boolean}) => Promise<string[]>}
- *   입력과 동일한 길이/순서의 한국어 번역 배열을 반환하는 translateSegments 함수.
+ * @returns {(params: {apiKey: string, model: string, segments: string[], targetLang?: string, tone?: string, glossary?: string, reasoningEffort?: string, debug?: boolean}) => Promise<string[]>}
+ *   입력과 동일한 길이/순서의 번역 배열을 반환하는 translateSegments 함수.
  */
 export function createTranslator({
   endpoint,
@@ -845,16 +878,17 @@ export function createTranslator({
   supportsResponseFormat = true,
 }) {
   /**
-   * 텍스트 세그먼트 배열을 한국어로 번역함.
+   * 텍스트 세그먼트 배열을 대상 언어로 번역함.
    *
    * @param {object} params - 번역 요청 파라미터.
    * @param {string} params.apiKey - API 키 (Bearer 토큰). 비어 있으면 인증 헤더를 생략함.
    * @param {string} params.model - 사용할 모델 이름.
    * @param {string[]} params.segments - 번역할 원문 문자열 배열.
-  * @param {string} [params.tone] - 번역 말투 키("banmal"|"jondaenmal"|"casual"). 미지정 시 기본 반말.
+   * @param {string} [params.targetLang] - 대상 언어 코드. 미지정 시 한국어.
+   * @param {string} [params.tone] - 번역 말투 키("banmal"|"jondaenmal"|"casual"). 미지정 시 기본 반말.
    * @param {string} [params.glossary] - 고정 용어집 원문(줄 단위 `원어=번역어` 매핑).
    * @param {boolean} [params.debug] - 디버그 로그 출력 여부.
-   * @returns {Promise<string[]>} 입력과 동일한 길이/순서의 한국어 번역 배열.
+   * @returns {Promise<string[]>} 입력과 동일한 길이/순서의 번역 배열.
    * @throws {Error} API 응답이 실패하거나(HTTP 오류) 응답 형식이 올바르지 않을 때.
    *   오류 메시지에는 진단을 위해 상태 코드/응답 원문 일부를 포함함.
    */
@@ -863,6 +897,7 @@ export function createTranslator({
     model,
     providerSlug,
     segments,
+    targetLang,
     tone,
     glossary,
     reasoningEffort,
@@ -890,7 +925,7 @@ export function createTranslator({
       segmentsObj[i] = seg;
     });
     // 시스템 프롬프트는 재시도 간 동일하므로 한 번만 구성함.
-    const systemPrompt = buildSystemPrompt({ tone, glossary });
+    const systemPrompt = buildSystemPrompt({ targetLang, tone, glossary });
     // 명시적 프롬프트 캐싱을 지원하는 프로바이더(OpenRouter 경유 Anthropic/Gemini/Qwen 등)는
     // 시스템 프롬프트를 content 배열의 cache_control 브레이크포인트로 표시해 캐싱을 활성화함.
     // 배열 형식을 거부한 모델·실행 제공자는 캐시 마커 없이 문자열로 전송함.

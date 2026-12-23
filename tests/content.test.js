@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { createI18n } from "./i18n-mock.js";
 
 const source = await readFile(new URL("../src/content.js", import.meta.url), "utf8");
 const url = "https://get.crackerbox.app/crackerbox/install/";
@@ -42,6 +43,7 @@ function createContent(responses = [], hostname = "www.reddit.com") {
     clearTimeout() {},
     location: { hostname },
     chrome: {
+      i18n: createI18n(),
       storage: {
         local: { async get() { return {}; } },
         onChanged: { addListener(fn) { change = fn; } },
@@ -337,7 +339,7 @@ test("진행 중인 요청과 완료된 결과를 공유하고 설정 변경 시
   api.timers.shift().fn();
   assert.deepEqual(api.requests, [["Home"]]);
   assert.ok(blocks.slice(0, 4).every((el) => el.innerHTML === "홈"));
-  api.change({ glossary: { newValue: "Home" } }, "local");
+  api.change({ targetLang: { newValue: "en" } }, "local");
   api.queue(blocks[4]);
   api.timers.shift().fn();
   await settle();
@@ -450,6 +452,7 @@ async function createFloatingPage({ stored = {}, responses = [], contentType = "
   let change;
   let onMessage;
   const chrome = {
+    i18n: createI18n(),
     storage: {
       local: {
         async get() { return stored; },
@@ -561,6 +564,8 @@ test("토스트를 꺼도 번역 오류와 연결 끊김을 플로팅 버튼에 
   page.press();
 
   page.chrome.runtime.id = undefined;
+  // 연결이 끊긴 뒤에는 chrome.i18n 호출이 실패하므로 미리 읽어 둔 문구를 사용해야 함.
+  page.chrome.i18n.getMessage = () => { throw new Error("Extension context invalidated."); };
   page.press();
   assert.equal(page.active, false);
   assert.match(button.title, /새로 고친 뒤/);

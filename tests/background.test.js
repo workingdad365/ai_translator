@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { createI18n } from "./i18n-mock.js";
 
 const speedSample = await readFile(new URL("../speed_test.txt", import.meta.url), "utf8");
 
@@ -12,11 +13,15 @@ test("백그라운드는 Claude 저장 설정으로 배치 번역과 속도 측�
   });
   let listener;
   let sample = speedSample;
+  let languageSettings = {};
+  let systemPrompt;
   // 서버 동작 모의: 요청당 고정 50ms + 문자당 0.1ms, serial 이면 한 번에 하나씩 처리함.
   const server = { serial: false, queue: Promise.resolve(), requests: [] };
   globalThis.chrome = {
+    i18n: createI18n(),
     storage: { local: { async get() {
       return {
+        ...languageSettings,
         provider: "claude",
         credentials: { claude: { apiKey: "claude-key", model: "claude-haiku-4-5" } },
       };
@@ -31,6 +36,7 @@ test("백그라운드는 Claude 저장 설정으로 배치 번역과 속도 측�
     assert.equal(url, "https://api.anthropic.com/v1/messages");
     assert.equal(options.headers["x-api-key"], "claude-key");
     const body = JSON.parse(options.body);
+    systemPrompt = body.system;
     assert.equal(body.model, "claude-haiku-4-5");
     const segments = JSON.parse(body.messages[0].content).segments;
     const chars = Object.values(segments).reduce((sum, text) => sum + text.length, 0);
@@ -56,9 +62,27 @@ test("백그라운드는 Claude 저장 설정으로 배치 번역과 속도 측�
   const batch = await send({ type: "translate-batch", segments: ["Home", "Models"] });
   assert.deepEqual(batch, { translations: ["번역0", "번역1"], missingIndices: [] });
 
+  // 과거 단일 용어집은 한국어에만 적용하고, 다른 언어는 언어별 용어집만 사용함.
+  languageSettings = { glossary: "Home=홈" };
+  await send({ type: "translate-batch", segments: ["Home"] });
+  assert.match(systemPrompt, /fluent Korean/);
+  assert.match(systemPrompt, /"Home" => "홈"/);
+  languageSettings = { targetLang: "ja", glossary: "Home=홈", glossaries: { ko: "Home=집", ja: "Home=ホーム" } };
+  await send({ type: "translate-batch", segments: ["Home"] });
+  assert.match(systemPrompt, /fluent Japanese/);
+  assert.match(systemPrompt, /"Home" => "ホーム"/);
+  assert.doesNotMatch(systemPrompt, /[가-힣]/);
+  languageSettings.targetLang = "unknown";
+  await send({ type: "translate-batch", segments: ["Home"] });
+  assert.match(systemPrompt, /fluent Korean/);
+  assert.match(systemPrompt, /"Home" => "집"/);
+
+  // 속도 측정은 대상 언어 설정과 무관하게 한국어로 실행함.
+  languageSettings.targetLang = "en";
   server.requests.length = 0;
   const parallel = await send({ type: "speed-test" });
   assert.equal(parallel.provider, "claude");
+  assert.match(systemPrompt, /fluent Korean/);
   assert.equal(parallel.requestCount, 5);
   assert.equal(parallel.parallelProbes, 3);
   assert.equal(server.requests.length, 5);

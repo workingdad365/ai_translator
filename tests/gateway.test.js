@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createI18n } from "./i18n-mock.js";
 
 import { translateSegments } from "../src/providers/gateway.js";
 
@@ -37,6 +38,8 @@ test("API 키가 없으면 인증 헤더를 생략한다", async (t) => {
 });
 
 test("인증 오류는 API 키가 없을 때만 입력 안내로 바꾼다", async (t) => {
+  globalThis.chrome = { i18n: createI18n() };
+  t.after(() => { delete globalThis.chrome; });
   t.mock.method(globalThis, "fetch", async () => new Response("No api key passed in.", { status: 401 }));
   await assert.rejects(request({ apiKey: "" }), /API 키가 필요합니다/);
   await assert.rejects(request(), /LLM Gateway API error \(401\)/);
@@ -88,6 +91,7 @@ test("백그라운드는 API 키 없이 게이트웨이를 사용하고 주소�
   let listener;
   const gateway = { model: "model", baseUrl: "http://localhost:4000/v1" };
   globalThis.chrome = {
+    i18n: createI18n(),
     storage: { local: { async get() { return { provider: "gateway", credentials: { gateway } }; } } },
     runtime: {
       getURL: (path) => `chrome-extension://test/${path}`,

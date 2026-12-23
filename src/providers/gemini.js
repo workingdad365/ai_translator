@@ -286,7 +286,7 @@ async function attemptTranslate({
 }
 
 /**
- * Gemini Interactions API로 HTML 세그먼트 배열을 한국어로 번역함.
+ * Gemini Interactions API로 HTML 세그먼트 배열을 대상 언어로 번역함.
  *
  * 요청은 상태 비저장(`store:false`)으로 실행하며, 입력 키를 고정한 JSON Schema로
  * 구조화된 출력을 강제한다. 네트워크 오류, 429, 5xx, 빈 응답은 지수 백오프로 최대
@@ -296,6 +296,7 @@ async function attemptTranslate({
  * @param {string} params.apiKey - Google AI Studio Gemini API 키.
  * @param {string} params.model - Interactions API 모델명.
  * @param {string[]} params.segments - 번역할 HTML 세그먼트 배열.
+ * @param {string} [params.targetLang] - 대상 언어 코드.
  * @param {string} [params.tone] - 말투 키.
  * @param {string} [params.glossary] - 고정 용어집 원문.
  * @param {string} [params.reasoningEffort] - 공통 추론 강도.
@@ -307,6 +308,7 @@ export async function translateSegments({
   apiKey,
   model,
   segments,
+  targetLang,
   tone,
   glossary,
   reasoningEffort,
@@ -317,7 +319,7 @@ export async function translateSegments({
     Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_REQUEST_TIMEOUT_MS;
   const totalChars = segments.reduce((sum, segment) => sum + segment.length, 0);
   const maxOutputTokens = computeMaxTokens(totalChars);
-  const systemInstruction = buildSystemPrompt({ tone, glossary });
+  const systemInstruction = buildSystemPrompt({ targetLang, tone, glossary });
   let thinkingLevel = NO_THINKING_LEVEL_MODELS.has(model)
     ? null
     : toThinkingLevel(reasoningEffort);

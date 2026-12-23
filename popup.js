@@ -1,12 +1,38 @@
 // 팝업 스크립트
-// 설정(AI 서비스/API 키/모델)을 저장소와 동기화하고,
+// 설정(대상 언어/AI 서비스/API 키/모델)을 저장소와 동기화하고,
 // 활성 탭의 번역 상태에 따라 "이 페이지 번역" / "번역 중지" 버튼을 토글함.
 // - 번역을 시작하면 팝업을 즉시 닫음.
 // - 번역 중인 페이지에서 팝업을 다시 열면 "번역 중지" 버튼이 표시되고, 누르면 세션을 멈춤.
 // - API 키/모델은 AI 서비스별로 개별 저장하므로, 서비스를 전환하면 해당
 //   서비스에 저장해 둔 값이 폼에 표시됨.
 
+/**
+ * 브라우저 언어에 맞는 UI 문구를 반환함.
+ *
+ * @param {string} key - _locales 의 messages.json 문구 키.
+ * @param {...*} subs - 문구의 $1, $2 자리에 넣을 값.
+ * @returns {string} 표시할 문구.
+ */
+function t(key, ...subs) {
+  return chrome.i18n.getMessage(key, subs.map(String));
+}
+
+/** popup.html 의 data-i18n* 속성에 지정한 문구를 채움. "키|값" 형식이면 값을 $1 에 넣음. */
+function localizeDocument() {
+  document.documentElement.lang = chrome.i18n.getUILanguage();
+  for (const [data, target] of [
+    ["i18n", "textContent"], ["i18nPlaceholder", "placeholder"], ["i18nAlt", "alt"], ["i18nLabel", "ariaLabel"],
+  ]) {
+    const attribute = data.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+    for (const el of document.querySelectorAll(`[data-${attribute}]`)) {
+      el[target] = t(...el.dataset[data].split("|"));
+    }
+  }
+}
+localizeDocument();
+
 const DEFAULT_PROVIDER = "openai";
+const DEFAULT_TARGET_LANG = "ko";
 const OPENROUTER_SORTING_VARIANTS = ["nitro", "floor", "exacto"];
 const OPENROUTER_ROUTING_VARIANTS = new Set([...OPENROUTER_SORTING_VARIANTS, "online"]);
 const AVAILABLE_PROVIDERS = new Set([
@@ -21,40 +47,41 @@ const AVAILABLE_PROVIDERS = new Set([
 const PROVIDER_META = {
   claude: {
     apiKeyHint: "sk-ant-...",
-    modelHint: "예: claude-haiku-4-5",
+    modelHint: t("modelHint", "claude-haiku-4-5"),
     modelsEndpoint: "https://api.anthropic.com/v1/models?limit=1000",
   },
   openai: {
     apiKeyHint: "sk-...",
-    modelHint: "예: gpt-5.4-mini",
+    modelHint: t("modelHint", "gpt-5.4-mini"),
     modelsEndpoint: "https://api.openai.com/v1/models",
   },
   openrouter: {
     apiKeyHint: "sk-or-...",
-    modelHint: "예: deepseek/deepseek-v4-flash",
+    modelHint: t("modelHint", "deepseek/deepseek-v4-flash"),
     modelsEndpoint: "https://openrouter.ai/api/v1/models",
   },
   gemini: {
-    apiKeyHint: "Google AI Studio API 키",
-    modelHint: "예: gemini-3.1-flash-lite",
+    apiKeyHint: t("apiKeyHintGemini"),
+    modelHint: t("modelHint", "gemini-3.1-flash-lite"),
     modelsEndpoint: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
   },
   // 게이트웨이의 모델 목록 주소는 사용자가 입력한 기본 주소로 구성함.
   gateway: {
-    apiKeyHint: "필요한 경우에만 입력",
-    modelHint: "예: 게이트웨이에 등록한 모델명",
+    apiKeyHint: t("apiKeyHintGateway"),
+    modelHint: t("modelHintGateway"),
   },
 };
 
 // 저장소 기본값. credentials 는 { [provider]: { apiKey, model } } 구조이며(gateway 는 baseUrl 추가),
 // apiKey/model 최상위 키는 과거 단일 형식과의 하위 호환을 위해서만 읽음.
+// glossaries 는 { [대상 언어]: 용어집 원문 } 구조이며, 과거 단일 glossary 는 한국어 용어집으로 읽음.
 const BATCH_PRESETS = {
   speed: { batchSize: 10, maxChars: 1000, concurrency: 5 },
   balanced: { batchSize: 15, maxChars: 1500, concurrency: 3 },
   cost: { batchSize: 30, maxChars: 5000, concurrency: 2 },
 };
 const BATCH_FIELDS = ["batchSize", "maxChars", "concurrency"];
-const PRESET_LABELS = { speed: "체감 속도 우선", balanced: "균형", cost: "비용 절감 우선" };
+const PRESET_LABELS = { speed: t("presetSpeed"), balanced: t("presetBalanced"), cost: t("presetCost") };
 // 속도 측정 결과로 최적화 기준별 값을 계산할 때 쓰는 배치 하나의 목표 응답 시간(초).
 const PRESET_TARGET_SEC = { speed: 4, balanced: 10, cost: 30 };
 // 측정한 병렬도가 동시 요청 수 대비 이 비율 이상이면 동시 요청을 충분히 처리한다고 판단함.
@@ -68,6 +95,7 @@ const DEFAULT_MAX_CHARS = BATCH_PRESETS.speed.maxChars;
 const DEFAULT_TIMEOUT_SEC = 60;
 const DEFAULT_CONCURRENCY = BATCH_PRESETS.speed.concurrency;
 const AUTO_SAVE_DELAY_MS = 300;
+// 한국어 용어집에만 적용하는 기본값.
 const DEFAULT_GLOSSARY = [
   "Sam Altman=샘 올트먼",
   "Elon Musk=일론 머스크",
@@ -78,8 +106,10 @@ const DEFAULT_GLOSSARY = [
 const STORAGE_DEFAULTS = {
   provider: DEFAULT_PROVIDER,
   credentials: {},
+  targetLang: DEFAULT_TARGET_LANG,
   tone: "banmal",
-  glossary: DEFAULT_GLOSSARY,
+  glossaries: {},
+  glossary: "",
   reasoningEffort: "none",
   batchSize: DEFAULT_BATCH_SIZE,
   maxChars: DEFAULT_MAX_CHARS,
@@ -96,6 +126,9 @@ const STORAGE_DEFAULTS = {
 let credentials = {};
 // 현재 폼에 표시 중인 프로바이더(전환 시 이전 입력값 보존에 사용).
 let shownProvider = DEFAULT_PROVIDER;
+// 대상 언어별 용어집 메모리 캐시와 현재 폼에 표시 중인 언어.
+let glossaries = {};
+let shownTargetLang = DEFAULT_TARGET_LANG;
 let openrouterModelReasoning = {};
 let lastReasoningSelection = "";
 let providerSelection = "";
@@ -104,6 +137,10 @@ let providerRequest = null;
 let speedProfiles = {};
 
 const els = {
+  targetLang: document.getElementById("target-lang"),
+  targetLangNotice: document.getElementById("target-lang-notice"),
+  toneField: document.getElementById("tone-field"),
+  glossaryLabel: document.getElementById("glossary-label"),
   provider: document.getElementById("provider"),
   gatewayUrlField: document.getElementById("gateway-url-field"),
   gatewayUrl: document.getElementById("gateway-url"),
@@ -221,9 +258,8 @@ function presetValues(preset) {
 function renderPresetNotice() {
   const profile = speedProfiles[speedProfileKey()];
   els.batchPresetNotice.textContent = profile
-    ? `현재 모델의 속도 측정 결과(${String(profile.measuredAt).slice(0, 10)})로 아래 세 값을 계산합니다. ` +
-      "예상 응답 시간이 길면 요청 타임아웃도 함께 늘립니다."
-    : "선택하면 아래 세 값이 함께 변경됩니다. 속도 측정을 하면 현재 모델에 맞춰 값을 다시 계산합니다.";
+    ? t("presetNoticeMeasured", String(profile.measuredAt).slice(0, 10))
+    : t("presetNotice");
 }
 
 // 별도 저장 없이 세 입력값으로 최적화 기준을 복원함.
@@ -340,11 +376,11 @@ function normalizeGatewayUrl(value) {
  */
 function missingSettingMessage({ provider, apiKey, model, baseUrl }) {
   if (provider === "gateway") {
-    if (!normalizeGatewayUrl(baseUrl)) return "http:// 또는 https://로 시작하는 게이트웨이 주소를 입력하세요.";
+    if (!normalizeGatewayUrl(baseUrl)) return t("needGatewayUrl");
   } else if (!apiKey) {
-    return "API 키를 먼저 입력하세요.";
+    return t("needApiKey");
   }
-  return model ? "" : "모델명을 먼저 입력하세요.";
+  return model ? "" : t("needModel");
 }
 
 /**
@@ -357,7 +393,7 @@ function missingSettingMessage({ provider, apiKey, model, baseUrl }) {
 async function requestGatewayPermission(baseUrl) {
   const { protocol, hostname } = new URL(baseUrl);
   const granted = await chrome.permissions.request({ origins: [`${protocol}//${hostname}/*`] });
-  if (!granted) throw new Error("게이트웨이 주소의 접근 권한이 허용되지 않았습니다.");
+  if (!granted) throw new Error(t("gatewayDenied"));
 }
 
 /**
@@ -375,10 +411,10 @@ function notify(target, text, kind = "info") {
 /** 번역 상태에 맞춰 버튼 문구/스타일을 갱신함. */
 function renderButton() {
   if (translating) {
-    els.translate.textContent = "번역 중지";
+    els.translate.textContent = t("stopTranslation");
     els.translate.dataset.mode = "stop";
   } else {
-    els.translate.textContent = "이 페이지 번역";
+    els.translate.textContent = t("translatePage");
     els.translate.dataset.mode = "start";
   }
 }
@@ -393,7 +429,7 @@ function renderCurrentSelection() {
   const model = els.model.value.trim();
 
   els.currentProvider.textContent = label.replace(/\s*\([^()]*\)\s*$/, "");
-  els.currentModel.textContent = model || "모델 미설정";
+  els.currentModel.textContent = model || t("modelNotSet");
   els.currentSelection.dataset.state = model ? "ok" : "empty";
 }
 
@@ -459,8 +495,8 @@ function showModelOptions(query = "") {
   if (!list.options.length) return;
   const count = filterOptions(list, query);
   notify(els.modelNotice, count
-    ? `전체 ${list.options.length}개 모델 중 ${count}개 표시. 모델명을 입력해 검색하세요.`
-    : "일치하는 모델이 없습니다. 모델 ID를 직접 입력할 수 있습니다.");
+    ? t("modelsShown", list.options.length, count)
+    : t("modelsNoMatch"));
 }
 
 function closeModelOptions() {
@@ -534,7 +570,9 @@ function updateModelReasoning(reset = false, previous = els.reasoningEffort.valu
     if (option.dataset.modelReasoning) option.remove();
   }
   if (isOpenRouter && Array.isArray(supported)) {
-    const labels = { medium: "보통", high: "높음", xhigh: "매우 높음", max: "최대" };
+    const labels = {
+      medium: t("reasoningMedium"), high: t("reasoningHigh"), xhigh: t("reasoningXhigh"), max: t("reasoningMax"),
+    };
     for (const [effort, label] of Object.entries(labels)) {
       if (!supported.includes(effort)) continue;
       const option = document.createElement("option");
@@ -570,8 +608,8 @@ function showProviderOptions(query = "") {
   const count = filterOptions(list, query);
   list.size = Math.min(5, Math.max(2, count));
   notify(els.openrouterProviderNotice, count
-    ? `실행 제공자 ${list.options.length}개 중 ${count}개 표시. 이름이나 식별자로 검색하세요.`
-    : "일치하는 제공자가 없습니다. 식별자를 직접 입력할 수 있습니다.");
+    ? t("providersShown", list.options.length, count)
+    : t("providersNoMatch"));
 }
 
 function closeProviderOptions() {
@@ -606,7 +644,7 @@ function updateProviderOptions(fetchOptions = true, force = false) {
   providerRequest = request;
   const isCurrent = () => providerRequest === request && els.provider.value === provider &&
     catalogModelId(els.model.value) === model && els.apiKey.value.trim() === apiKey;
-  notify(els.openrouterProviderNotice, "실행 제공자 조회 중...");
+  notify(els.openrouterProviderNotice, t("providersFetching"));
   request.promise = (async () => {
     try {
       const modelPath = model.split("/").map(encodeURIComponent).join("/");
@@ -616,7 +654,7 @@ function updateProviderOptions(fetchOptions = true, force = false) {
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
-      if (!Array.isArray(data?.data?.endpoints)) throw new Error("잘못된 엔드포인트 응답");
+      if (!Array.isArray(data?.data?.endpoints)) throw new Error(t("providersBadResponse"));
       const providers = new Map();
       for (const endpoint of data.data.endpoints) {
         if (endpoint?.status !== 0 || typeof endpoint.tag !== "string" || !endpoint.tag.trim()) continue;
@@ -641,7 +679,7 @@ function updateProviderOptions(fetchOptions = true, force = false) {
         showProviderOptions();
       } else {
         notify(els.openrouterProviderNotice,
-          slugs.length ? `${providers.get(slugs[0])} (단일 제공자)` : "사용 가능한 실행 제공자가 없습니다.",
+          slugs.length ? t("providersSingle", providers.get(slugs[0])) : t("providersNone"),
           slugs.length ? "success" : "info");
       }
       scheduleAutoSave();
@@ -649,7 +687,7 @@ function updateProviderOptions(fetchOptions = true, force = false) {
       if (!isCurrent()) return;
       providerRequest = null;
       els.openrouterProvider.disabled = false;
-      notify(els.openrouterProviderNotice, `실행 제공자 조회 실패 (${error.message})`, "error");
+      notify(els.openrouterProviderNotice, t("providersFailed", error.message), "error");
     }
   })();
   return request.promise;
@@ -715,7 +753,7 @@ function findModelArray(value, depth = 0) {
 async function fetchModelList(endpoint, headers) {
   const response = await fetch(endpoint, { headers });
   if (!response.ok) {
-    const error = new Error(`모델 목록 요청 실패 (HTTP ${response.status})`);
+    const error = new Error(t("modelsHttpError", response.status));
     error.status = response.status;
     throw error;
   }
@@ -725,7 +763,7 @@ async function fetchModelList(endpoint, headers) {
   try {
     data = JSON.parse(raw);
   } catch {
-    throw new Error(`모델 목록 응답이 JSON이 아닙니다. (앞부분: ${raw.slice(0, 120)})`);
+    throw new Error(t("modelsNotJson", raw.slice(0, 120)));
   }
 
   const items = findModelArray(data) ?? [];
@@ -751,7 +789,7 @@ async function requestModels(provider, apiKey, baseUrl) {
     return fetchModelList(`${baseUrl}/models`, apiKey ? { Authorization: `Bearer ${apiKey}` } : {});
   }
   const meta = PROVIDER_META[provider];
-  if (!meta?.modelsEndpoint) throw new Error("이 프로바이더는 모델 조회를 지원하지 않습니다.");
+  if (!meta?.modelsEndpoint) throw new Error(t("modelsUnsupported"));
 
   if (provider === "claude") {
     const headers = {
@@ -769,7 +807,7 @@ async function requestModels(provider, apiKey, baseUrl) {
       const data = JSON.parse(page.raw);
       if (!data.has_more) break;
       if (!data.last_id || cursors.has(data.last_id)) {
-        throw new Error("Claude 모델 목록의 다음 페이지 정보를 확인할 수 없습니다.");
+        throw new Error(t("modelsNextPageError"));
       }
       cursors.add(data.last_id);
       endpoint = `${meta.modelsEndpoint}&after_id=${encodeURIComponent(data.last_id)}`;
@@ -798,8 +836,8 @@ async function fetchModelOptions() {
   }
 
   els.fetchModels.disabled = true;
-  els.fetchModels.textContent = "가져오는 중...";
-  notify(els.modelNotice, "모델 목록을 조회하고 있습니다.");
+  els.fetchModels.textContent = t("fetchingModels");
+  notify(els.modelNotice, t("fetchingModelsNotice"));
 
   try {
     if (isGateway) {
@@ -829,20 +867,20 @@ async function fetchModelOptions() {
       showModelOptions();
     } else {
       els.modelList.hidden = true;
-      notify(els.modelNotice, "사용 가능한 모델이 없습니다.", "error");
+      notify(els.modelNotice, t("modelsNone"), "error");
     }
     await updateProviderOptions(true, true);
   } catch (error) {
     // 게이트웨이는 API 키 없이 요청할 수 있으므로 서버가 인증을 요구할 때 입력을 안내함.
     if (isGateway && !apiKey && error.status === 401) {
-      notify(els.modelNotice, "이 게이트웨이는 API 키가 필요합니다. API 키를 입력한 뒤 다시 시도하세요.", "error");
+      notify(els.modelNotice, t("gatewayNeedsKeyRetry"), "error");
       els.apiKey.focus();
       return;
     }
-    notify(els.modelNotice, error.message || "모델 목록을 가져오지 못했습니다.", "error");
+    notify(els.modelNotice, error.message || t("modelsFailed"), "error");
   } finally {
     els.fetchModels.disabled = false;
-    els.fetchModels.textContent = "모델 가져오기";
+    els.fetchModels.textContent = t("fetchModels");
   }
 }
 
@@ -859,6 +897,22 @@ function captureShownCredentials() {
       ? { baseUrl: normalizeGatewayUrl(els.gatewayUrl.value) || els.gatewayUrl.value.trim() }
       : {}),
   };
+}
+
+/** 현재 폼의 용어집 입력값을 표시 중인 대상 언어의 캐시에 반영함. 한국어는 비우면 기본값을 사용함. */
+function captureShownGlossary() {
+  glossaries[shownTargetLang] =
+    els.glossary.value.trim() || (shownTargetLang === "ko" ? DEFAULT_GLOSSARY : "");
+}
+
+/** 대상 언어의 용어집을 표시하고, 한국어에만 적용되는 말투 선택란의 표시 여부를 갱신함. */
+function fillTargetLangFields() {
+  shownTargetLang = els.targetLang.value;
+  const isKorean = shownTargetLang === "ko";
+  els.toneField.hidden = !isKorean;
+  els.glossaryLabel.textContent = t("glossary", els.targetLang.selectedOptions[0]?.textContent ?? shownTargetLang);
+  els.glossary.placeholder = isKorean ? DEFAULT_GLOSSARY : t("glossaryPlaceholder");
+  els.glossary.value = glossaries[shownTargetLang] || (isKorean ? DEFAULT_GLOSSARY : "");
 }
 
 /** 저장소의 설정값을 입력 폼에 반영함. */
@@ -882,7 +936,13 @@ async function loadSettings() {
   els.provider.value = provider;
   els.tone.value = cfg.tone;
   els.reasoningEffort.value = cfg.reasoningEffort;
-  els.glossary.value = cfg.glossary?.trim() || DEFAULT_GLOSSARY;
+  glossaries = cfg.glossaries && typeof cfg.glossaries === "object" ? { ...cfg.glossaries } : {};
+  // 과거 단일 용어집을 한국어 용어집으로 이관함.
+  glossaries.ko ||= cfg.glossary?.trim() || DEFAULT_GLOSSARY;
+  els.targetLang.value = cfg.targetLang;
+  // 선택지에 없는 값이 저장되어 있으면 기본 언어를 사용함.
+  if (!els.targetLang.value) els.targetLang.value = DEFAULT_TARGET_LANG;
+  fillTargetLangFields();
   els.batchSize.value = normalizeBatchSize(cfg.batchSize);
   els.maxChars.value = normalizeMaxChars(cfg.maxChars);
   els.concurrency.value = normalizeConcurrency(cfg.concurrency);
@@ -941,6 +1001,7 @@ async function saveSettings(updateForm = true) {
   }
   if (updateForm) await updateProviderOptions();
   captureShownCredentials();
+  captureShownGlossary();
   const provider = els.provider.value;
 
   // 수동 저장과 번역 시작 시에는 보정된 값을 폼에도 표시하되,
@@ -949,23 +1010,23 @@ async function saveSettings(updateForm = true) {
   const maxChars = normalizeMaxChars(els.maxChars.value);
   const concurrency = normalizeConcurrency(els.concurrency.value);
   const timeoutSec = normalizeTimeoutSec(els.timeoutSec.value);
-  const glossary = els.glossary.value.trim() || DEFAULT_GLOSSARY;
   if (updateForm) {
     els.batchSize.value = batchSize;
     els.maxChars.value = maxChars;
     els.concurrency.value = concurrency;
     syncBatchPreset();
     els.timeoutSec.value = timeoutSec;
-    els.glossary.value = glossary;
+    els.glossary.value = glossaries[shownTargetLang];
     if (provider === "gateway") els.gatewayUrl.value = credentials.gateway.baseUrl;
   }
 
   await chrome.storage.local.set({
     provider,
     credentials,
+    targetLang: shownTargetLang,
     tone: els.tone.value,
     reasoningEffort: els.reasoningEffort.value,
-    glossary,
+    glossaries,
     batchSize,
     maxChars,
     concurrency,
@@ -991,9 +1052,9 @@ function scheduleAutoSave() {
     autoSaveTimer = null;
     try {
       await saveSettings(false);
-      notify(els.saveNotice, "변경사항이 자동 저장되었습니다.", "success");
+      notify(els.saveNotice, t("autoSaved"), "success");
     } catch {
-      notify(els.saveNotice, "설정을 자동 저장하지 못했습니다.", "error");
+      notify(els.saveNotice, t("autoSaveFailed"), "error");
     }
   }, AUTO_SAVE_DELAY_MS);
 }
@@ -1054,7 +1115,7 @@ async function startTranslation() {
 
   const tab = await getActiveTab();
   if (!tab?.id) {
-    notify(els.notice, "활성 탭을 찾을 수 없습니다.", "error");
+    notify(els.notice, t("noActiveTab"), "error");
     return;
   }
 
@@ -1065,7 +1126,7 @@ async function startTranslation() {
     // 콘텐츠 스크립트를 주입할 수 없는 페이지(예: chrome:// 페이지, 확장 스토어)
     notify(
       els.notice,
-      "이 페이지에서는 번역을 실행할 수 없습니다. 일반 웹 페이지에서 시도하세요.",
+      t("pageNotSupported"),
       "error",
     );
   }
@@ -1083,7 +1144,7 @@ async function stopTranslation() {
   }
   translating = false;
   renderButton();
-  notify(els.notice, "번역을 중지했습니다. 더 이상 번역하지 않습니다.", "success");
+  notify(els.notice, t("translationStoppedPopup"), "success");
 }
 
 /**
@@ -1105,38 +1166,38 @@ function formatSpeedResult(result, applied) {
   const long = result.longProbe;
 
   lines.push(
-    `요청 고정 지연 ${(result.overheadMs / 1000).toFixed(2)}초 / 처리 속도 ${Math.round(1000 / result.msPerChar).toLocaleString()} 자/s`,
+    t("speedLatency", (result.overheadMs / 1000).toFixed(2), Math.round(1000 / result.msPerChar).toLocaleString()),
   );
   if (long?.outputTokens > 0) {
-    lines.push(`출력 ${(long.outputTokens / (Math.max(long.ms, 1) / 1000)).toFixed(1)} tok/s (긴 요청 기준)`);
+    lines.push(t("speedTokens", (long.outputTokens / (Math.max(long.ms, 1) / 1000)).toFixed(1)));
   } else {
-    lines.push("이 프로바이더는 토큰 사용량을 반환하지 않아 tok/s 를 계산할 수 없습니다.");
+    lines.push(t("speedNoTokens"));
   }
   lines.push(result.parallelism >= result.parallelProbes * PARALLEL_READY_RATIO
-    ? `동시 요청 ${result.parallelProbes}개를 함께 처리함 (병렬도 ${result.parallelism.toFixed(1)})`
-    : `동시 요청을 거의 순서대로 처리함 (병렬도 ${result.parallelism.toFixed(1)} / ${result.parallelProbes})`);
-  lines.push(`요청 ${result.requestCount}회 / 전체 ${seconds.toFixed(2)}초 / ${result.model}`);
-  lines.push(`예문 ${result.inputChars.toLocaleString()}자 → 번역 ${result.outputChars.toLocaleString()}자`);
+    ? t("speedParallel", result.parallelProbes, result.parallelism.toFixed(1))
+    : t("speedSerial", result.parallelProbes, result.parallelism.toFixed(1)));
+  lines.push(t("speedTotal", result.requestCount, seconds.toFixed(2), result.model));
+  lines.push(t("speedChars", result.inputChars.toLocaleString(), result.outputChars.toLocaleString()));
   if (usage) {
     lines.push(
-      `토큰 입력 ${usage.inputTokens ?? "?"} / 출력 ${usage.outputTokens ?? "?"} / 합계 ${usage.totalTokens ?? "?"}`,
+      t("speedUsage", usage.inputTokens ?? "?", usage.outputTokens ?? "?", usage.totalTokens ?? "?"),
     );
   }
 
   if (!applied) {
-    lines.push("직접 설정 상태라 값을 바꾸지 않았습니다. 최적화 기준을 선택하면 측정 결과로 계산한 값이 적용됩니다.");
+    lines.push(t("speedCustom"));
     return lines.join("\n");
   }
   lines.push(
-    `'${PRESET_LABELS[applied.preset]}' 기준 적용: 배치 ${applied.batchSize}개 / ${applied.maxChars}자 / ` +
-      `동시 ${applied.concurrency}개 / 타임아웃 ${applied.timeoutSec}초`,
+    t("speedApplied", PRESET_LABELS[applied.preset], applied.batchSize, applied.maxChars,
+      applied.concurrency, applied.timeoutSec),
   );
-  lines.push(`배치 하나의 예상 응답 시간은 약 ${applied.latencySec.toFixed(1)}초입니다.`);
+  lines.push(t("speedExpected", applied.latencySec.toFixed(1)));
   if (applied.latencySec > PRESET_TARGET_SEC[applied.preset]) {
-    lines.push(`목표(${PRESET_TARGET_SEC[applied.preset]}초)보다 느린 모델이라 배치를 최소 크기로 맞췄습니다.`);
+    lines.push(t("speedSlow", PRESET_TARGET_SEC[applied.preset]));
   }
   if (applied.timeoutShort) {
-    lines.push("예상 응답 시간이 길어 최대 타임아웃(300초)으로도 부족할 수 있습니다.");
+    lines.push(t("speedTimeoutShort"));
   }
   return lines.join("\n");
 }
@@ -1155,8 +1216,8 @@ async function runSpeedTest() {
   }
 
   els.speedTest.disabled = true;
-  els.speedTest.textContent = "측정 중...";
-  notify(els.speedNotice, "예문을 번역하며 측정 중입니다. 팝업을 닫지 마세요.");
+  els.speedTest.textContent = t("speedTesting");
+  notify(els.speedNotice, t("speedTestingNotice"));
 
   try {
     if (cfg.provider === "gateway") await requestGatewayPermission(cfg.baseUrl);
@@ -1164,7 +1225,7 @@ async function runSpeedTest() {
     const key = speedProfileKey();
     const preset = els.batchPreset.value;
     const result = await chrome.runtime.sendMessage({ type: "speed-test" });
-    if (!result) throw new Error("백그라운드에서 응답이 없습니다.");
+    if (!result) throw new Error(t("speedNoResponse"));
     if (result.error) {
       notify(els.speedNotice, result.error, "error");
       return;
@@ -1183,10 +1244,10 @@ async function runSpeedTest() {
     }
     notify(els.speedNotice, formatSpeedResult(result, applied && { preset, ...applied }), "success");
   } catch (error) {
-    notify(els.speedNotice, error.message || "속도 측정에 실패했습니다.", "error");
+    notify(els.speedNotice, error.message || t("speedFailed"), "error");
   } finally {
     els.speedTest.disabled = false;
-    els.speedTest.textContent = "속도 측정";
+    els.speedTest.textContent = t("speedTest");
   }
 }
 
@@ -1197,6 +1258,14 @@ els.translate.addEventListener("click", () => {
   } else {
     startTranslation();
   }
+});
+
+// 대상 언어 전환: 현재 용어집을 이전 언어에 보존하고, 새 언어의 용어집을 표시함.
+els.targetLang.addEventListener("change", () => {
+  captureShownGlossary();
+  fillTargetLangFields();
+  notify(els.targetLangNotice, t("targetLangNotice"));
+  scheduleAutoSave();
 });
 
 // 프로바이더 전환: 현재 입력값을 이전 프로바이더에 보존하고, 새 프로바이더의
@@ -1302,7 +1371,7 @@ els.save.addEventListener("click", async () => {
     autoSaveTimer = null;
   }
   await saveSettings();
-  notify(els.saveNotice, "설정을 저장했습니다.", "success");
+  notify(els.saveNotice, t("settingsSaved"), "success");
 });
 
 els.speedTest.addEventListener("click", runSpeedTest);
