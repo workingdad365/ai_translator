@@ -14,14 +14,14 @@ Features
 - Adjustable batch size, parallel requests, timeout, and reasoning effort
 - Speed test with bundled sample text, which can tune the batch settings for you
 - Stop at any time and see progress on the page
-- Floating button on the page to start and stop translation (you can move or hide it)
+- Floating button to start and stop translation on sites you have translated before (you can move it, hide it, or remove it from individual sites)
 - English and Korean UI, chosen automatically from your browser language
 
 How to use
 1. Open the extension's settings and choose an AI service.
 2. Enter your API key for that service and the model to use.
 3. Choose the language to translate into. The default is Korean.
-4. On the page you want to translate, click the floating button, or click the extension icon and then "Translate this page".
+4. On the page you want to translate, click the extension icon and then "Translate this page". On sites you have translated before, you can also click the floating button.
 5. Scroll down, and newly visible text is translated as well.
 
 Please note

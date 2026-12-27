@@ -33,6 +33,8 @@ When you fetch a model list, a request with the necessary authentication is sent
 
 API keys and settings are stored in chrome.storage.local. The extension does not sync settings through chrome.storage.sync. API keys are not separately encrypted.
 
+To decide where to show the floating button, the extension stores the hostnames (for example, example.com) of sites where you run a translation in chrome.storage.local. It does not store full page URLs or visit times, and it does not store sites translated in an Incognito window. This list is not sent anywhere, and you can remove individual sites from it in the settings.
+
 Page state and caches used for translation are kept in memory while the extension runs. You can change saved values in the settings, or remove the extension to delete its local data. Retention and deletion of data already sent to an external AI service follow that service's policies and your account settings.
 
 ## 5. Debug log

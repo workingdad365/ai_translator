@@ -17,7 +17,7 @@ OpenRouter and LLM Gateway use the OpenAI-compatible Chat Completions API, Claud
 - **Target language**: Choose Korean (default), English, Japanese, Chinese (Simplified or Traditional), Spanish, French, German, or Vietnamese at the top of the popup. Text that is already translated does not change, so reload the page after switching languages.
 - **UI language**: The popup, floating button, and messages appear in Korean if your browser is set to Korean, and in English otherwise. This is separate from the target language.
 - **Runs only when you ask**: Translation starts only when you click **Translate this page** in the popup or the **floating button** on the page. Pages are never translated automatically on load.
-- **Floating button**: Click the button at the bottom right of the page to start, and click again to stop. Text that is already translated stays translated. You can drag the button, and its position applies to every page. You can hide it in the settings (shown by default). If an error stops translation, the button shows `Error`; hover over it to see the reason.
+- **Floating button**: Appears only on sites (matched by hostname) where you have run a translation from the popup at least once. Click the button at the bottom right of the page to start, and click again to stop. Text that is already translated stays translated. You can drag the button, and its position applies to every page. You can hide it in the settings (shown by default). If an error stops translation, the button shows `Error`; hover over it to see the reason.
 - **Visible text first**: Text in the viewport is translated first, and **translation continues as you scroll** (`IntersectionObserver`).
 - **Dynamic content**: Content added later, such as by infinite scroll, is detected and translated (`MutationObserver`).
 - **Your own API key and model**: Enter them yourself (for example OpenAI `gpt-5.4-mini`, OpenRouter `deepseek/deepseek-v4-flash`, or Gemini `gemini-3.1-flash-lite`).
@@ -58,9 +58,10 @@ OpenRouter and LLM Gateway use the OpenAI-compatible Chat Completions API, Claud
    - **Batch size**, **character cap**, **parallel requests**, and **request timeout** can also be set by hand.
    - Turn on **Debug log** if you need to diagnose a problem.
 3. Choose the language under **Translate to** at the top of the popup (default: Korean).
-4. On the page you want to translate, click the floating button (**Go**), or click the extension icon and then **Translate this page**.
+4. On the page you want to translate, click the extension icon and then **Translate this page**. On sites you have translated before, you can also click the floating button (**Go**).
+   - The hostnames of sites you translate are stored only in your browser. Sites translated in an Incognito window are not stored.
    - For tabs that were open before you installed or updated the extension, reload the page to use the floating button.
-   - To hide the button, turn off **Floating button** in the settings.
+   - To hide the button, turn off **Floating button** in the settings. To hide it on one site only, click **Remove** next to that site in the list below the setting. Translating the site again adds it back.
 5. The visible part is translated first, and the rest follows as you scroll.
 6. Progress appears at the bottom right of the page.
 
