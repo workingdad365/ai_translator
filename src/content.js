@@ -172,15 +172,17 @@
   // 팝업에서 변경되면 실시간 반영함.
   let debug = false;
   let showProgressToast = true;
+  let floatingButtonEnabled = false;
+  let siteTranslated = false; // 이 사이트에서 번역을 실행한 적이 있는지 여부
   chrome.storage.local.get(
     [
-      "debug", "showProgressToast", "showFloatingButton", "floatingButtonPosition",
+      "debug", "showProgressToast", "showFloatingButton", "floatingButtonPosition", "translatedSites",
       "batchSize", "maxChars", "concurrency",
     ],
   ).then(
     ({
       debug: d, showProgressToast: showToast, showFloatingButton, floatingButtonPosition: position,
-      batchSize, maxChars, concurrency,
+      translatedSites, batchSize, maxChars, concurrency,
     }) => {
       debug = Boolean(d);
       showProgressToast = showToast !== false;
@@ -188,7 +190,8 @@
       applyMaxChars(maxChars);
       applyConcurrency(concurrency);
       applyFloatingButtonPosition(position);
-      setFloatingButtonVisible(showFloatingButton !== false);
+      floatingButtonEnabled = showFloatingButton !== false;
+      applyTranslatedSites(translatedSites);
     },
   );
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -205,7 +208,11 @@
       applyFloatingButtonPosition(changes.floatingButtonPosition.newValue);
     }
     if (changes.showFloatingButton) {
-      setFloatingButtonVisible(changes.showFloatingButton.newValue !== false);
+      floatingButtonEnabled = changes.showFloatingButton.newValue !== false;
+      updateFloatingButtonVisibility();
+    }
+    if (changes.translatedSites) {
+      applyTranslatedSites(changes.translatedSites.newValue, changes.translatedSites.oldValue);
     }
     if (changes.batchSize) applyBatchSize(changes.batchSize.newValue);
     if (changes.maxChars) applyMaxChars(changes.maxChars.newValue);
@@ -1474,6 +1481,7 @@
     observeMutationRoot(document);
 
     renderFloatingButton();
+    void rememberTranslatedSite();
     showToast(t("toastStart"), "info");
     scanAndObserve();
     // 늦게 렌더되는 페이지를 감안해 재스캔 여유를 둔 뒤, 그래도 대상이 없으면
@@ -1705,6 +1713,35 @@
       });
     }
     return moved;
+  }
+
+  function updateFloatingButtonVisibility() {
+    setFloatingButtonVisible(floatingButtonEnabled && siteTranslated);
+  }
+
+  function applyTranslatedSites(sites, previousSites) {
+    const included = (list) => Array.isArray(list) && list.includes(location.hostname);
+    if (included(sites)) siteTranslated = true;
+    // 시크릿 창에서 번역한 사이트는 원래 목록에 없으므로 목록에서 제거된 경우에만 숨김.
+    else if (included(previousSites)) siteTranslated = false;
+    updateFloatingButtonVisibility();
+  }
+
+  /** 번역을 실행한 사이트를 저장해 다음 방문부터 플로팅 버튼을 표시함. */
+  async function rememberTranslatedSite() {
+    if (siteTranslated) return;
+    siteTranslated = true;
+    updateFloatingButtonVisibility();
+    // 시크릿 창에서 방문한 사이트는 저장소에 남기지 않음.
+    if (!location.hostname || chrome.extension?.inIncognitoContext) return;
+    try {
+      const { translatedSites } = await chrome.storage.local.get("translatedSites");
+      const sites = Array.isArray(translatedSites) ? translatedSites : [];
+      if (sites.includes(location.hostname)) return;
+      await chrome.storage.local.set({ translatedSites: [...sites, location.hostname] });
+    } catch (err) {
+      logError("content/rememberTranslatedSite", `failed to save site: ${err.message}`);
+    }
   }
 
   /**

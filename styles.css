@@ -230,6 +230,51 @@ body {
   color: var(--muted);
 }
 
+/* 플로팅 버튼을 표시할 사이트 목록 */
+.translated-sites {
+  margin: 6px 0 0 22px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.translated-sites > summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.translated-sites ul {
+  max-height: 160px;
+  margin: 6px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.translated-sites li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 0;
+}
+
+.translated-sites li > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.settings .translated-sites .secondary-button {
+  flex-shrink: 0;
+  margin-top: 0;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.translated-sites .secondary-button:hover {
+  background: var(--bg);
+}
+
 .field input,
 .field select,
 .field textarea {

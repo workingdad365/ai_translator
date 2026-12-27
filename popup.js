@@ -168,6 +168,9 @@ const els = {
   debug: document.getElementById("debug"),
   showProgressToast: document.getElementById("show-progress-toast"),
   showFloatingButton: document.getElementById("show-floating-button"),
+  translatedSites: document.getElementById("translated-sites"),
+  translatedSitesSummary: document.getElementById("translated-sites-summary"),
+  translatedSiteList: document.getElementById("translated-site-list"),
   translate: document.getElementById("translate-button"),
   save: document.getElementById("save-button"),
   speedTest: document.getElementById("speed-test-button"),
@@ -915,6 +918,39 @@ function fillTargetLangFields() {
   els.glossary.value = glossaries[shownTargetLang] || (isKorean ? DEFAULT_GLOSSARY : "");
 }
 
+/** 플로팅 버튼을 표시할 사이트 목록을 현재 탭의 사이트부터 이름순으로 표시함. */
+async function renderTranslatedSites() {
+  const [{ translatedSites }, tab] = await Promise.all([
+    chrome.storage.local.get({ translatedSites: [] }), getActiveTab(),
+  ]);
+  const sites = Array.isArray(translatedSites) ? [...translatedSites] : [];
+  const current = tab?.url ? new URL(tab.url).hostname : "";
+  sites.sort((a, b) => (b === current) - (a === current) || a.localeCompare(b));
+
+  els.translatedSites.hidden = sites.length === 0;
+  els.translatedSitesSummary.textContent = t("translatedSites", sites.length);
+  els.translatedSiteList.replaceChildren(...sites.map((site) => {
+    const name = document.createElement("span");
+    name.textContent = site;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "secondary-button";
+    remove.textContent = t("removeSite");
+    remove.ariaLabel = `${site} ${t("removeSite")}`;
+    remove.addEventListener("click", () => removeTranslatedSite(site));
+    const row = document.createElement("li");
+    row.replaceChildren(name, remove);
+    return row;
+  }));
+}
+
+/** 사이트를 목록에서 제거함. 열려 있는 탭의 플로팅 버튼은 저장소 변경 이벤트로 바로 숨겨짐. */
+async function removeTranslatedSite(site) {
+  const { translatedSites } = await chrome.storage.local.get({ translatedSites: [] });
+  await chrome.storage.local.set({ translatedSites: translatedSites.filter((value) => value !== site) });
+  await renderTranslatedSites();
+}
+
 /** 저장소의 설정값을 입력 폼에 반영함. */
 async function loadSettings() {
   const cfg = await chrome.storage.local.get({
@@ -1381,4 +1417,5 @@ window.addEventListener("pagehide", flushAutoSave);
 // 초기화: 설정 로드 후 현재 탭의 번역 상태를 반영함.
 els.appVersion.textContent = `v${chrome.runtime.getManifest().version}`;
 loadSettings();
+renderTranslatedSites();
 refreshStatus();

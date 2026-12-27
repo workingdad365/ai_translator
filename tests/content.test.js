@@ -428,7 +428,10 @@ test("과대 블록은 전송하지 않고 원문을 유지하며 나머지 블�
   assert.ok(api.notices.every(({ kind }) => kind !== "error"));
 });
 
-async function createFloatingPage({ stored = {}, responses = [], contentType = "text/html" } = {}) {
+async function createFloatingPage({
+  stored = {}, responses = [], contentType = "text/html", incognito = false,
+} = {}) {
+  stored = { translatedSites: ["example.com"], ...stored };
   const children = [];
   class Element {
     constructor() {
@@ -453,6 +456,7 @@ async function createFloatingPage({ stored = {}, responses = [], contentType = "
   let onMessage;
   const chrome = {
     i18n: createI18n(),
+    extension: { inIncognitoContext: incognito },
     storage: {
       local: {
         async get() { return stored; },
@@ -486,7 +490,7 @@ async function createFloatingPage({ stored = {}, responses = [], contentType = "
     host().button.listeners[type]({ button: 0, pointerId: 1, clientX: x, clientY: y, isTrusted });
   return {
     chrome, saved, host, fire, translateBatch: window.translateBatch,
-    change: (key, newValue) => change({ [key]: { newValue } }, "local"),
+    change: (key, newValue, oldValue) => change({ [key]: { newValue, oldValue } }, "local"),
     send: (type) => onMessage({ type }, null, () => {}),
     get active() {
       let status;
@@ -501,6 +505,53 @@ async function createFloatingPage({ stored = {}, responses = [], contentType = "
     },
   };
 }
+
+test("플로팅 버튼은 번역을 실행한 사이트에만 표시하고 사이트를 한 번만 저장한다", async () => {
+  const stored = { translatedSites: ["other.example.com"] };
+  const page = await createFloatingPage({ stored });
+  assert.equal(page.host(), undefined);
+  page.send("start-translation");
+  assert.equal(page.host().button.textContent, "중지");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(page.saved, [{ translatedSites: ["other.example.com", "example.com"] }]);
+  page.press();
+  page.press();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(page.saved.length, 1);
+
+  // 같은 사이트의 다른 탭에서 번역을 실행하면 바로 표시함.
+  const otherTab = await createFloatingPage({ stored });
+  otherTab.change("translatedSites", ["another.example.com"]);
+  assert.equal(otherTab.host(), undefined);
+  otherTab.change("translatedSites", ["example.com"]);
+  assert.equal(otherTab.host().button.textContent, "번역");
+
+  const hidden = await createFloatingPage({ stored: { ...stored, showFloatingButton: false } });
+  hidden.send("start-translation");
+  assert.equal(hidden.host(), undefined);
+});
+
+test("목록에서 제거한 사이트는 버튼을 바로 숨기고 다시 번역하면 표시한다", async () => {
+  const page = await createFloatingPage();
+  page.change("translatedSites", ["example.com"], ["example.com", "other.example.com"]);
+  assert.equal(page.host().button.textContent, "번역");
+  page.change("translatedSites", [], ["example.com"]);
+  assert.equal(page.host(), undefined);
+  page.send("start-translation");
+  assert.equal(page.host().button.textContent, "중지");
+});
+
+test("시크릿 창에서 번역한 사이트는 저장하지 않고 현재 페이지에만 버튼을 표시한다", async () => {
+  const page = await createFloatingPage({ stored: { translatedSites: undefined }, incognito: true });
+  assert.equal(page.host(), undefined);
+  page.send("start-translation");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(page.host().button.textContent, "중지");
+  assert.deepEqual(page.saved, []);
+  // 다른 사이트가 추가되거나 제거되어도 현재 페이지의 버튼은 유지함.
+  page.change("translatedSites", [], ["other.example.com"]);
+  assert.equal(page.host().button.textContent, "중지");
+});
 
 test("플로팅 버튼은 기본으로 표시하고 설정 변경을 즉시 반영한다", async () => {
   const page = await createFloatingPage();

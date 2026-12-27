@@ -120,6 +120,33 @@ test("플로팅 버튼은 기본으로 표시하고 끈 설정을 저장하고 �
   assert.equal(reopened.element("show-floating-button").checked, false);
 });
 
+test("플로팅 버튼을 표시하는 사이트를 현재 사이트부터 보여주고 항목별로 제거한다", async () => {
+  const empty = await createPopup();
+  assert.equal(empty.element("translated-sites").hidden, true);
+
+  const popup = await createPopup({ translatedSites: ["b.example.com", "c.example.com", "a.example.com"] });
+  const rows = () => popup.element("translated-site-list").options;
+  const names = () => rows().map((row) => row.options[0].textContent);
+  assert.equal(popup.element("translated-sites").hidden, false);
+  assert.match(popup.element("translated-sites-summary").textContent, /3개/);
+  assert.deepEqual(names(), ["a.example.com", "b.example.com", "c.example.com"]);
+
+  popup.run(`chrome.tabs.query = async () => [{ id: 1, url: "https://c.example.com/page" }]`);
+  await popup.run("renderTranslatedSites()");
+  assert.deepEqual(names(), ["c.example.com", "a.example.com", "b.example.com"]);
+
+  // 팝업을 연 뒤 다른 탭에서 추가한 사이트를 덮어쓰지 않음.
+  popup.storage.translatedSites.push("d.example.com");
+  await rows()[0].options[1].listeners.click[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(popup.storage.translatedSites, ["b.example.com", "a.example.com", "d.example.com"]);
+  assert.deepEqual(names(), ["a.example.com", "b.example.com", "d.example.com"]);
+
+  // 설정 저장은 사이트 목록을 바꾸지 않음.
+  await popup.emit("save-button", "click");
+  assert.equal(popup.storage.translatedSites.length, 3);
+});
+
 test("속도 측정 결과로 최적화 기준별 배치 설정과 타임아웃을 계산한다", async () => {
   const popup = await createPopup();
   const recommend = (profile, preset, timeout = 60) => {
