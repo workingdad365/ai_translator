@@ -37,6 +37,7 @@
   ]);
   const PROTECTED_SELECTOR = [...PROTECTED_TAGS].map((tag) => tag.toLowerCase()).join(",");
   const IS_REDDIT = /(^|\.)reddit\.com$/i.test(location.hostname);
+  const IS_YOUTUBE = /(^|\.)youtube\.com$/i.test(location.hostname);
   const IS_BLURAY_FORUM = location.hostname === "forum.blu-ray.com";
   const replyFragments = new WeakSet();
   const REDDIT_AD_SELECTOR = 'advertise-button, [data-part="advertise"]';
@@ -62,6 +63,10 @@
    * @returns {boolean} 문장 안에서 부모 블록과 함께 번역할 인라인 요소이면 true.
    */
   function isInlineElement(el) {
+    // 제목의 커스텀 요소를 유지하고 댓글 본문을 숨겨진 배지와 분리함.
+    if (IS_YOUTUBE && el.matches(
+      "h1 > yt-formatted-string, yt-attributed-string#content-text, yt-formatted-string#content-text",
+    )) return false;
     // Reddit처럼 레이아웃 목적으로 p를 display:inline으로 바꾸는 페이지에서도
     // 의미상 독립된 문단은 상위 컨테이너에 합쳐지지 않도록 블록 경계를 유지함.
     if (SEMANTIC_BLOCK_TAGS.has(el.tagName) || replyFragments.has(el)) return false;

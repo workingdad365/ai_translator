@@ -38,7 +38,7 @@ function createContent(responses = [], hostname = "www.reddit.com") {
 
   const context = vm.createContext({
     window, Element, performance, document: {}, ShadowRoot: class {},
-    getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+    getComputedStyle: (el) => ({ display: el.display ?? "block", visibility: "visible" }),
     setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
     clearTimeout() {},
     location: { hostname },
@@ -76,6 +76,7 @@ function createContent(responses = [], hostname = "www.reddit.com") {
     stopTranslation = () => { active = false; };
     active = true;
     window.test = {
+      blockContainer, isTranslatableBlock,
       translateBatch, queuedBlocks, failedBlocks, scanned, stop, notices, skippedSources,
       queue(...elements) {
         for (const el of elements) pendingBlocks.add(el);
@@ -91,6 +92,34 @@ function createContent(responses = [], hostname = "www.reddit.com") {
   })();`), context);
   return { ...window.test, hooks: window.test, Element, requests, timers, change };
 }
+
+test("YouTube 제목 요소를 유지하고 숨겨진 배지 옆의 댓글 본문도 수집한다", () => {
+  const api = createContent([], "www.youtube.com");
+  function element(tagName, display, parentElement, id = "") {
+    const el = Object.assign(new api.Element("中文"), {
+      tagName, display, parentElement, id, children: [],
+      matches(selector) {
+        const tag = tagName.toLowerCase();
+        return selector.split(", ").some((part) =>
+          (parentElement?.tagName === "H1" && part === `h1 > ${tag}`) ||
+          part === `${tag}#${id}`);
+      },
+    });
+    parentElement?.children.push(el);
+    return el;
+  }
+  const heading = element("H1", "flow-root");
+  const title = element("YT-FORMATTED-STRING", "inline", heading);
+  const content = element("DIV", "flow-root");
+  element("YT-PDG-COMMENT-CHIP-RENDERER", "none", content);
+  const comment = element("YT-ATTRIBUTED-STRING", "inline", content, "content-text");
+  for (const host of [title, comment]) {
+    const span = element("SPAN", "inline", host);
+    assert.equal(api.blockContainer(span), host);
+    assert.equal(api.isTranslatableBlock(host), true);
+    assert.equal(api.isTranslatableBlock(host.parentElement), false);
+  }
+});
 
 test("Reddit 목록의 일반 텍스트 캐시를 링크가 있는 상세 본문에 재사용하지 않는다", () => {
   const api = createContent();
